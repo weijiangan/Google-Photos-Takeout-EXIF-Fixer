@@ -1,0 +1,12 @@
+{
+  "title": "with_geo.jpg",
+  "photoTakenTime": {
+    "timestamp": "1615819800",
+    "formatted": "Mar 15, 2021, 2:30:00 PM UTC"
+  },
+  "geoDataExif": {
+    "latitude": 1.3521,
+    "longitude": 103.8198,
+    "altitude": 15.5
+  }
+}
