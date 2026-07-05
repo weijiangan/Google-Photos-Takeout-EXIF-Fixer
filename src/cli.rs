@@ -21,6 +21,10 @@ pub struct Config {
     /// Export matched pairs to a CSV file
     #[arg(long)]
     pub export_csv: Option<PathBuf>,
+
+    /// Compare existing EXIF with JSON sidecar values (implies --dry-run)
+    #[arg(long, default_value_t = false)]
+    pub compare: bool,
 }
 
 impl Config {
@@ -51,6 +55,7 @@ mod tests {
             dry_run: true,
             log: "info".to_string(),
             export_csv: None,
+            compare: false,
         };
         assert!(config.validate().is_err());
     }
@@ -62,6 +67,7 @@ mod tests {
             dry_run: true,
             log: "info".to_string(),
             export_csv: None,
+            compare: false,
         };
         assert!(config.validate().is_ok());
     }
@@ -73,6 +79,7 @@ mod tests {
             dry_run: true,
             log: "invalid".to_string(),
             export_csv: None,
+            compare: false,
         };
         assert!(config.validate().is_err());
     }

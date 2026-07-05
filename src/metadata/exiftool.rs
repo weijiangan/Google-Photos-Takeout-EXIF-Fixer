@@ -168,6 +168,131 @@ pub fn write_to_file(
     result
 }
 
+// ---------------------------------------------------------------------------
+// Reading existing EXIF metadata (for --compare mode)
+// ---------------------------------------------------------------------------
+
+/// Existing EXIF values read from a media file via `exiftool -n`.
+#[derive(Debug, Clone, Default)]
+pub struct ExistingExif {
+    /// `DateTimeOriginal` as epoch seconds, or `None` if absent.
+    pub datetime_original: Option<i64>,
+    /// `GPSLatitude` in decimal degrees, or `None` if absent.
+    pub gps_latitude: Option<f64>,
+    /// `GPSLongitude` in decimal degrees, or `None` if absent.
+    pub gps_longitude: Option<f64>,
+    /// `GPSAltitude` in metres, or `None` if absent.
+    pub gps_altitude: Option<f64>,
+}
+
+/// Read existing EXIF metadata from a media file.
+///
+/// Spawns `exiftool -n -DateTimeOriginal -GPSLatitude -GPSLongitude
+/// -GPSAltitude <file>`.  The `-n` flag produces numeric output (epoch
+/// seconds for dates, decimal degrees for GPS) which makes comparison
+/// with the JSON sidecar values trivial.
+///
+/// Returns a parsed [`ExistingExif`] on success, or an error when
+/// exiftool cannot be spawned or exits with a non-zero status.
+pub fn read_existing_metadata(file_path: &Path) -> Result<ExistingExif> {
+    use std::process::Command;
+
+    let output = Command::new("exiftool")
+        .args([
+            "-n",
+            "-DateTimeOriginal",
+            "-GPSLatitude",
+            "-GPSLongitude",
+            "-GPSAltitude",
+        ])
+        .arg(file_path.as_os_str())
+        .output()
+        .map_err(|e| AppError::Execution(format!("Failed to spawn exiftool: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Execution(format!(
+            "exiftool failed on {}: {}",
+            file_path.display(),
+            stderr.trim(),
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_exiftool_read_output(&stdout))
+}
+
+/// Parse exiftool's `-n` output into an [`ExistingExif`] struct.
+///
+/// Expected format (one tag per line, numeric values thanks to `-n`):
+///
+/// ```text
+/// Date/Time Original              : 1615811430
+/// GPS Latitude                    : 37.7749
+/// GPS Longitude                   : -122.4194
+/// GPS Altitude                    : 16
+/// ```
+///
+/// Missing tags show a `-` placeholder:
+///
+/// ```text
+/// Date/Time Original              : -
+/// ```
+fn parse_exiftool_read_output(output: &str) -> ExistingExif {
+    let mut exif = ExistingExif::default();
+
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // Lines are "Tag Name : value"
+        let (tag, value) = match line.split_once(':') {
+            Some((t, v)) => (t.trim(), v.trim()),
+            None => continue,
+        };
+
+        // Absent tags produce "-" as the value.
+        if value == "-" || value.is_empty() {
+            continue;
+        }
+
+        // Normalise: lowercase, strip everything non-alphanumeric.
+        let tag_normalised: String = tag
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+
+        match tag_normalised.as_str() {
+            "datetimeoriginal" => {
+                if let Ok(epoch) = value.parse::<i64>() {
+                    exif.datetime_original = Some(epoch);
+                }
+            }
+            "gpslatitude" => {
+                if let Ok(lat) = value.parse::<f64>() {
+                    exif.gps_latitude = Some(lat);
+                }
+            }
+            "gpslongitude" => {
+                if let Ok(lon) = value.parse::<f64>() {
+                    exif.gps_longitude = Some(lon);
+                }
+            }
+            "gpsaltitude" => {
+                if let Ok(alt) = value.parse::<f64>() {
+                    exif.gps_altitude = Some(alt);
+                }
+            }
+            _ => {} // Ignore unexpected tags.
+        }
+    }
+
+    exif
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +462,65 @@ mod tests {
         assert_ne!(ok, warn);
         assert!(matches!(ok, ExiftoolResult::Success));
         assert!(matches!(warn, ExiftoolResult::Warning(_)));
+    }
+
+    // === parse_exiftool_read_output tests ===
+
+    #[test]
+    fn test_parse_all_tags_present() {
+        let input = "Date/Time Original              : 1615811430\n\
+                     GPS Latitude                    : 37.7749\n\
+                     GPS Longitude                   : -122.4194\n\
+                     GPS Altitude                    : 16\n";
+        let exif = parse_exiftool_read_output(input);
+        assert_eq!(exif.datetime_original, Some(1615811430));
+        assert!((exif.gps_latitude.unwrap() - 37.7749).abs() < 0.0001);
+        assert!((exif.gps_longitude.unwrap() - (-122.4194)).abs() < 0.0001);
+        assert!((exif.gps_altitude.unwrap() - 16.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn test_parse_all_tags_absent() {
+        let input = "Date/Time Original              : -\n\
+                     GPS Latitude                    : -\n\
+                     GPS Longitude                   : -\n\
+                     GPS Altitude                    : -\n";
+        let exif = parse_exiftool_read_output(input);
+        assert!(exif.datetime_original.is_none());
+        assert!(exif.gps_latitude.is_none());
+        assert!(exif.gps_longitude.is_none());
+        assert!(exif.gps_altitude.is_none());
+    }
+
+    #[test]
+    fn test_parse_empty_output() {
+        let exif = parse_exiftool_read_output("");
+        assert!(exif.datetime_original.is_none());
+        assert!(exif.gps_latitude.is_none());
+    }
+
+    #[test]
+    fn test_parse_partial_tags() {
+        let input = "Date/Time Original              : 1615811430\n\
+                     GPS Latitude                    : -\n\
+                     GPS Longitude                   : -\n\
+                     GPS Altitude                    : -\n";
+        let exif = parse_exiftool_read_output(input);
+        assert_eq!(exif.datetime_original, Some(1615811430));
+        assert!(exif.gps_latitude.is_none());
+        assert!(exif.gps_longitude.is_none());
+        assert!(exif.gps_altitude.is_none());
+    }
+
+    #[test]
+    fn test_parse_no_altitude_line() {
+        let input = "Date/Time Original              : 1615811430\n\
+                     GPS Latitude                    : 37.7749\n\
+                     GPS Longitude                   : -122.4194\n";
+        let exif = parse_exiftool_read_output(input);
+        assert_eq!(exif.datetime_original, Some(1615811430));
+        assert!(exif.gps_latitude.is_some());
+        assert!(exif.gps_longitude.is_some());
+        assert!(exif.gps_altitude.is_none());
     }
 }

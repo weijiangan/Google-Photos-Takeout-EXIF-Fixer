@@ -270,7 +270,13 @@ impl Takeout {
         &self,
         input_dir: &Path,
         dry_run: bool,
+        compare: bool,
     ) -> crate::errors::Result<ProcessingResult> {
+        // If comparing, bail early when exiftool isn't installed.
+        if compare {
+            exiftool::check_exiftool_installed()?;
+        }
+
         let mut catalog = catalog::DirectoryCatalog::pass_one(input_dir)?;
 
         // Populate stats before solve_puzzle consumes the maps.
@@ -286,6 +292,21 @@ impl Takeout {
         stats.duplicates = catalog.duplicates.len();
         stats.unmatched_jsons = catalog.unmatched_jsons.len();
         stats.unmatched_media = catalog.unmatched_media.len();
+
+        // In compare mode we skip the write/dry-run loop entirely —
+        // comparison happens in main.rs after process() returns.
+        if compare {
+            return Ok(ProcessingResult {
+                matched: catalog.matched_files,
+                duplicates: catalog.duplicates,
+                unmatched_jsons: catalog.unmatched_jsons,
+                unmatched_media: catalog.unmatched_media,
+                stats,
+                writes_succeeded: 0,
+                writes_warned: 0,
+                writes_failed: Vec::new(),
+            });
+        }
 
         let mut writes_succeeded = 0usize;
         let mut writes_warned = 0usize;
@@ -672,7 +693,7 @@ mod tests {
         .unwrap();
 
         let takeout = Takeout::new(test_dir.clone());
-        let result = takeout.process(&test_dir, true) // dry_run — exiftool may not be installed
+        let result = takeout.process(&test_dir, true, false) // dry_run — exiftool may not be installed
             .expect("process should succeed");
 
         // Stats
@@ -720,10 +741,10 @@ mod tests {
         std::fs::write(test_dir.join("DSC_0101(1).JPG"), b"jpg").unwrap();
 
         let first = Takeout::new(test_dir.clone())
-            .process(&test_dir, true)
+            .process(&test_dir, true, false)
             .expect("first run");
         let second = Takeout::new(test_dir.clone())
-            .process(&test_dir, true)
+            .process(&test_dir, true, false)
             .expect("second run");
 
         // Matched count must be identical.

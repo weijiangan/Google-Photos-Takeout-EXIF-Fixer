@@ -1,0 +1,299 @@
+use std::path::{Path, PathBuf};
+
+use crate::gps;
+use crate::json::google_meta::GoogleMetaData;
+use chrono::TimeZone;
+use chrono::Utc;
+
+use super::exiftool::ExistingExif;
+
+// ---------------------------------------------------------------------------
+// Data types
+// ---------------------------------------------------------------------------
+
+/// Status of one field in the comparison between existing EXIF and JSON sidecar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComparisonStatus {
+    /// Value exists and would not change.
+    NoChange,
+    /// Field has no current value; JSON would add one.
+    WouldAdd,
+    /// Current value differs from what the JSON would write.
+    WouldChange,
+}
+
+/// Comparison result for a single metadata field.
+#[derive(Debug, Clone)]
+pub struct FieldComparison {
+    /// Display name of the field (e.g. `"DateTimeOriginal"`, `"GPSLatitude"`).
+    pub field_name: String,
+    /// Current value from the file (formatted for display), or `None` if absent.
+    pub existing: Option<String>,
+    /// Value the JSON would write (formatted for display), or `None` if the field
+    /// would not be written at all.
+    pub would_write: Option<String>,
+    /// Comparison status.
+    pub status: ComparisonStatus,
+}
+
+/// Comparison result for a single matched asset.
+#[derive(Debug, Clone)]
+pub struct AssetComparison {
+    pub file_path: PathBuf,
+    pub matcher_used: String,
+    pub livephoto_partner: Option<Box<AssetComparison>>,
+    pub fields: Vec<FieldComparison>,
+}
+
+// ---------------------------------------------------------------------------
+// Comparison builder
+// ---------------------------------------------------------------------------
+
+/// Build a full comparison between existing EXIF and what the JSON sidecar
+/// would write.
+///
+/// Only fields that the JSON would actually set are included (same logic as
+/// [`super::exiftool::build_exiftool_args`]).
+pub fn build_comparison(
+    file_path: &Path,
+    existing: &ExistingExif,
+    metadata: &GoogleMetaData,
+    matcher_used: &str,
+) -> AssetComparison {
+    let mut fields: Vec<FieldComparison> = Vec::new();
+
+    // ---- Timestamp ----
+    if let Some(ref ts_obj) = metadata.photo_taken_time {
+        if let Some(dt) = ts_obj.to_datetime() {
+            let would_write = dt.format("%Y:%m:%d %H:%M:%S").to_string();
+            let json_epoch: Option<i64> = ts_obj.timestamp.parse().ok();
+
+            let existing_display = existing.datetime_original.and_then(|e| {
+                Utc.timestamp_opt(e, 0)
+                    .single()
+                    .map(|dt| dt.format("%Y:%m:%d %H:%M:%S").to_string())
+            });
+
+            let status = match (&existing_display, json_epoch) {
+                (Some(_), Some(json_ts)) if existing.datetime_original == Some(json_ts) => {
+                    ComparisonStatus::NoChange
+                }
+                (Some(_), Some(_)) => ComparisonStatus::WouldChange,
+                (None, Some(_)) => ComparisonStatus::WouldAdd,
+                _ => ComparisonStatus::WouldAdd,
+            };
+
+            fields.push(FieldComparison {
+                field_name: "DateTimeOriginal".to_string(),
+                existing: existing_display,
+                would_write: Some(would_write),
+                status,
+            });
+        }
+    }
+
+    // ---- GPS ----
+    let geo = metadata.geo_data_exif.as_ref().or(metadata.geo_data.as_ref());
+    if let Some(geo) = geo {
+        if geo.latitude != 0.0 || geo.longitude != 0.0 {
+            fields.push(compare_gps_field(
+                "GPSLatitude",
+                existing.gps_latitude,
+                Some(geo.latitude),
+                |v| {
+                    let ns = if v >= 0.0 { "N" } else { "S" };
+                    format!("{:.6} {}", v.abs(), ns)
+                },
+            ));
+
+            fields.push(compare_gps_field(
+                "GPSLongitude",
+                existing.gps_longitude,
+                Some(geo.longitude),
+                |v| {
+                    let ew = if v >= 0.0 { "E" } else { "W" };
+                    format!("{:.6} {}", v.abs(), ew)
+                },
+            ));
+
+            if geo.altitude != 0.0 {
+                fields.push(compare_gps_field(
+                    "GPSAltitude",
+                    existing.gps_altitude,
+                    Some(geo.altitude),
+                    |v| format!("{} m", gps::format_gps_altitude(v)),
+                ));
+            }
+        }
+    }
+
+    AssetComparison {
+        file_path: file_path.to_path_buf(),
+        matcher_used: matcher_used.to_string(),
+        livephoto_partner: None,
+        fields,
+    }
+}
+
+/// Compare a single numeric GPS field, formatting both existing and
+/// would-write values with the same display function.
+fn compare_gps_field(
+    field_name: &str,
+    existing_val: Option<f64>,
+    would_write_val: Option<f64>,
+    fmt: fn(f64) -> String,
+) -> FieldComparison {
+    let existing_display = existing_val.map(|v| fmt(v));
+    let would_write_display = would_write_val.map(|v| fmt(v));
+
+    let status = match (existing_val, would_write_val) {
+        (Some(e), Some(w)) if (e - w).abs() < 1e-6 => ComparisonStatus::NoChange,
+        (Some(_), Some(_)) => ComparisonStatus::WouldChange,
+        (None, Some(_)) => ComparisonStatus::WouldAdd,
+        _ => ComparisonStatus::NoChange,
+    };
+
+    FieldComparison {
+        field_name: field_name.to_string(),
+        existing: existing_display,
+        would_write: would_write_display,
+        status,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::goog_geo::GoogGeoData;
+    use crate::json::goog_time::GoogTimeObject;
+
+    fn meta(ts: Option<&str>, geo: Option<GoogGeoData>) -> GoogleMetaData {
+        GoogleMetaData {
+            title: "test".to_string(),
+            photo_taken_time: ts.map(|s| GoogTimeObject {
+                timestamp: s.to_string(),
+            }),
+            geo_data_exif: geo,
+            geo_data: None,
+        }
+    }
+
+    fn existing(
+        ts: Option<i64>,
+        lat: Option<f64>,
+        lon: Option<f64>,
+        alt: Option<f64>,
+    ) -> ExistingExif {
+        ExistingExif {
+            datetime_original: ts,
+            gps_latitude: lat,
+            gps_longitude: lon,
+            gps_altitude: alt,
+        }
+    }
+
+    // ---- build_comparison tests ----
+
+    #[test]
+    fn test_comparison_all_no_change() {
+        let m = meta(Some("1615811430"), Some(GoogGeoData {
+            latitude: 37.7749,
+            longitude: -122.4194,
+            altitude: 16.0,
+        }));
+        let ex = existing(
+            Some(1615811430),
+            Some(37.7749),
+            Some(-122.4194),
+            Some(16.0),
+        );
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        assert!(c.fields.iter().all(|f| f.status == ComparisonStatus::NoChange));
+    }
+
+    #[test]
+    fn test_comparison_all_would_add() {
+        let m = meta(Some("1615811430"), Some(GoogGeoData {
+            latitude: 37.7749,
+            longitude: -122.4194,
+            altitude: 16.0,
+        }));
+        let ex = existing(None, None, None, None);
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        assert!(c.fields.iter().all(|f| f.status == ComparisonStatus::WouldAdd));
+    }
+
+    #[test]
+    fn test_comparison_would_change_timestamp() {
+        let m = meta(Some("1615811430"), None);
+        let ex = existing(Some(1000000000), None, None, None);
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        let ts_field = c.fields.iter().find(|f| f.field_name == "DateTimeOriginal").unwrap();
+        assert_eq!(ts_field.status, ComparisonStatus::WouldChange);
+    }
+
+    #[test]
+    fn test_comparison_no_timestamp_in_json() {
+        let m = meta(None, None);
+        let ex = existing(Some(1615811430), None, None, None);
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        assert!(c.fields.is_empty());
+    }
+
+    #[test]
+    fn test_comparison_no_gps_in_json() {
+        let m = meta(Some("1615811430"), None);
+        let ex = existing(
+            Some(1615811430),
+            Some(37.7749),
+            Some(-122.4194),
+            Some(16.0),
+        );
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        // Only timestamp field, no GPS fields.
+        assert_eq!(c.fields.len(), 1);
+        assert_eq!(c.fields[0].field_name, "DateTimeOriginal");
+    }
+
+    #[test]
+    fn test_comparison_zero_gps_skipped() {
+        let m = meta(None, Some(GoogGeoData {
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude: 0.0,
+        }));
+        let ex = existing(None, None, None, None);
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        // 0,0 GPS is meaningless — should not appear in comparison.
+        assert!(c.fields.is_empty());
+    }
+
+    #[test]
+    fn test_comparison_altitude_zero_skipped() {
+        let m = meta(None, Some(GoogGeoData {
+            latitude: 37.7749,
+            longitude: -122.4194,
+            altitude: 0.0,
+        }));
+        let ex = existing(None, Some(37.7749), Some(-122.4194), Some(0.0));
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        // Lat and lon present, altitude omitted (zero in JSON).
+        let names: Vec<&str> = c.fields.iter().map(|f| f.field_name.as_str()).collect();
+        assert!(names.contains(&"GPSLatitude"));
+        assert!(names.contains(&"GPSLongitude"));
+        assert!(!names.contains(&"GPSAltitude"));
+    }
+
+    // ---- ComparisonStatus enum test ----
+
+    #[test]
+    fn test_comparison_status_equality() {
+        assert_eq!(ComparisonStatus::NoChange, ComparisonStatus::NoChange);
+        assert_ne!(ComparisonStatus::NoChange, ComparisonStatus::WouldAdd);
+        assert_ne!(ComparisonStatus::WouldAdd, ComparisonStatus::WouldChange);
+    }
+}
