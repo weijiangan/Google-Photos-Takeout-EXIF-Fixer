@@ -4,8 +4,18 @@ use clap::Parser;
 use gphotos_takeout_tool::cli::Config;
 use gphotos_takeout_tool::metadata::compare::{self, AssetComparison, ComparisonStatus};
 use gphotos_takeout_tool::metadata::exiftool;
+use gphotos_takeout_tool::takeout::catalog::MatchedAsset;
 use gphotos_takeout_tool::takeout::Takeout;
 use tracing::info;
+
+/// Maximum number of matched / comparison items to print before collapsing.
+/// Set `GPHOTOS_COLLAPSE_LIMIT` to override (default: 20).
+fn collapse_limit() -> usize {
+    std::env::var("GPHOTOS_COLLAPSE_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20)
+}
 
 fn main() {
     // Parse CLI arguments
@@ -46,7 +56,7 @@ fn main() {
 
     // ---- output ----
     if config.compare {
-        print_comparisons(&result);
+        print_comparisons(&result, config.conflicts_only);
     } else {
         print_summary(&result, dry_run);
     }
@@ -75,11 +85,16 @@ fn main() {
 
 fn print_comparisons(
     result: &gphotos_takeout_tool::takeout::ProcessingResult,
+    conflicts_only: bool,
 ) {
     let total = result.matched.len();
     println!();
     println!("══════════════════════════════════════════════");
-    println!("  gphotos-takeout-tool — Compare Report");
+    if conflicts_only {
+        println!("  gphotos-takeout-tool — Compare Report (conflicts only)");
+    } else {
+        println!("  gphotos-takeout-tool — Compare Report");
+    }
     println!("══════════════════════════════════════════════");
     println!();
 
@@ -129,9 +144,36 @@ fn print_comparisons(
         }
     }
 
+    // ---- conflicts-only filter ----
+    let conflicts: Vec<&AssetComparison> = comparisons
+        .iter()
+        .filter(|c| c.fields.iter().any(|f| f.status == ComparisonStatus::WouldChange))
+        .collect();
+    let display: Vec<&AssetComparison> = if conflicts_only {
+        conflicts.clone()
+    } else {
+        comparisons.iter().collect()
+    };
+
     // ---- per-file detail ----
-    for cmp in &comparisons {
-        print_asset_comparison(cmp);
+    let limit = collapse_limit();
+    let total = display.len();
+    if total == 0 {
+        println!("  (no conflicts found)\n");
+    } else if total <= limit {
+        for cmp in &display {
+            print_asset_comparison(cmp);
+        }
+    } else {
+        let head = limit / 2;
+        let tail = limit - head;
+        for cmp in &display[..head] {
+            print_asset_comparison(cmp);
+        }
+        println!("... {} comparison items not shown ...\n", total - limit);
+        for cmp in &display[total - tail..] {
+            print_asset_comparison(cmp);
+        }
     }
 
     // ---- summary stats ----
@@ -139,13 +181,21 @@ fn print_comparisons(
         .iter()
         .filter(|c| c.fields.iter().all(|f| f.status == ComparisonStatus::NoChange))
         .count();
-    let changed = comparisons.len() - unchanged;
+    let conflicts_count = conflicts.len();
+    let additions = comparisons.len() - unchanged - conflicts_count;
 
-    println!("══════════════════════════════════════════════");
-    println!("  {} files compared", comparisons.len());
-    println!("    {} files: no changes needed", unchanged);
-    println!("    {} files: would be modified", changed);
-    println!("══════════════════════════════════════════════");
+    if conflicts_only {
+        println!("══════════════════════════════════════════════");
+        println!("  {} conflicts ({} files compared total)", conflicts_count, comparisons.len());
+        println!("══════════════════════════════════════════════");
+    } else {
+        println!("══════════════════════════════════════════════");
+        println!("  {} files compared", comparisons.len());
+        println!("    {} files: no changes needed", unchanged);
+        println!("    {} files: would add metadata only", additions);
+        println!("    {} files: would overwrite existing values ⚠", conflicts_count);
+        println!("══════════════════════════════════════════════");
+    }
     println!();
 
     // Also show unmatched summary.
@@ -214,6 +264,28 @@ fn print_asset_comparison(cmp: &AssetComparison) {
 // regular summary output (dry-run / normal mode)
 // ---------------------------------------------------------------------------
 
+/// Print one matched-asset line (used by both full and collapsed output).
+fn print_matched_asset(m: &MatchedAsset) {
+    print!(
+        "    {}  ←  {}.json",
+        m.file.path.display(),
+        m.file.path.display()
+    );
+    if m.livephoto_partner.is_some() {
+        print!("  📷 live-photo");
+    }
+    let has_ts = m.metadata.photo_taken_time.is_some();
+    let has_gps = m.metadata.geo_data_exif.is_some() || m.metadata.geo_data.is_some();
+    if has_ts && has_gps {
+        print!("  [timestamp + GPS]");
+    } else if has_ts {
+        print!("  [timestamp]");
+    } else if has_gps {
+        print!("  [GPS]");
+    }
+    println!("  [{}]", m.matcher_used);
+}
+
 fn print_summary(
     result: &gphotos_takeout_tool::takeout::ProcessingResult,
     dry_run: bool,
@@ -248,26 +320,28 @@ fn print_summary(
         } else {
             "Matched pairs"
         };
-        println!("  {}:", label);
-        for m in &result.matched {
-            print!(
-                "    {}  ←  {}.json",
-                m.file.path.display(),
-                m.file.path.display()
+        let limit = collapse_limit();
+        let total = result.matched.len();
+
+        if total <= limit {
+            println!("  {}:", label);
+            for m in &result.matched {
+                print_matched_asset(m);
+            }
+        } else {
+            let head = limit / 2;
+            let tail = limit - head;
+            println!(
+                "  {} ({} total, showing first {} and last {}):",
+                label, total, head, tail,
             );
-            if m.livephoto_partner.is_some() {
-                print!("  📷 live-photo");
+            for m in &result.matched[..head] {
+                print_matched_asset(m);
             }
-            let has_ts = m.metadata.photo_taken_time.is_some();
-            let has_gps = m.metadata.geo_data_exif.is_some() || m.metadata.geo_data.is_some();
-            if has_ts && has_gps {
-                print!("  [timestamp + GPS]");
-            } else if has_ts {
-                print!("  [timestamp]");
-            } else if has_gps {
-                print!("  [GPS]");
+            println!("    ... {} matched items not shown ...", total - limit);
+            for m in &result.matched[total - tail..] {
+                print_matched_asset(m);
             }
-            println!("  [{}]", m.matcher_used);
         }
         println!();
     }

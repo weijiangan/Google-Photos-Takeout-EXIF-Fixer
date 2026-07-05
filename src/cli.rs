@@ -25,6 +25,11 @@ pub struct Config {
     /// Compare existing EXIF with JSON sidecar values (implies --dry-run)
     #[arg(long, default_value_t = false)]
     pub compare: bool,
+
+    /// When used with --compare, only show files with conflicting values
+    /// (existing value differs from what the JSON would write)
+    #[arg(long, default_value_t = false)]
+    pub conflicts_only: bool,
 }
 
 impl Config {
@@ -56,6 +61,7 @@ mod tests {
             log: "info".to_string(),
             export_csv: None,
             compare: false,
+            conflicts_only: false,
         };
         assert!(config.validate().is_err());
     }
@@ -68,6 +74,7 @@ mod tests {
             log: "info".to_string(),
             export_csv: None,
             compare: false,
+            conflicts_only: false,
         };
         assert!(config.validate().is_ok());
     }
@@ -80,6 +87,7 @@ mod tests {
             log: "invalid".to_string(),
             export_csv: None,
             compare: false,
+            conflicts_only: false,
         };
         assert!(config.validate().is_err());
     }
