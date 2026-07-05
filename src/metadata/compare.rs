@@ -157,9 +157,15 @@ fn compare_gps_field(
 
     fn equal(e: f64, w: f64, round: bool) -> bool {
         if round {
-            e.round() == w.round()
+            // Altitude from phone GPS is typically ±10m. Allow a 2m
+            // tolerance so Google's rounding (e.g. 67.46 → 68) doesn't
+            // show as a conflict.
+            (e.round() - w.round()).abs() <= 2.0
         } else {
-            (e - w).abs() < 1e-6
+            // 1e-4° ≈ 11m at the equator — phone GPS precision.
+            // Catches Google's JSON rounding (e.g. 3.156683 vs 3.156700)
+            // without flagging them as real conflicts.
+            (e - w).abs() < 1e-4
         }
     }
 

@@ -176,6 +176,8 @@ fn print_comparisons(
     }
 
     // ---- conflicts-only filter ----
+    // Show files that have at least one field where the existing EXIF
+    // value differs from what the JSON would write.
     let conflicts: Vec<&AssetComparison> = comparisons
         .iter()
         .filter(|c| c.fields.iter().any(|f| f.status == ComparisonStatus::WouldChange))
