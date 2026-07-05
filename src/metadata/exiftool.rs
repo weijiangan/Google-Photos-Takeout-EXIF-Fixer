@@ -539,22 +539,28 @@ mod tests {
     // === write_metadata tests ===
 
     #[test]
-    fn test_write_metadata_exiftool_not_installed() {
-        // When exiftool is missing, Command::new("exiftool").output()
-        // returns an Err (or the OS can't find the binary).
-        // In either case write_metadata should return an error.
+    fn test_write_metadata_file_not_found() {
+        // When the target file doesn't exist, exiftool exits with code 1
+        // (warning) if it's installed, or Command fails if it isn't.
         let args = vec![
             "-overwrite_original".to_string(),
             "nonexistent.jpg".to_string(),
         ];
         let result = write_metadata(Path::new("nonexistent.jpg"), &args);
-        // exiftool isn't installed → must be an error.
-        assert!(result.is_err(), "expected Err, got {result:?}");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("exiftool") || msg.contains("Failed to spawn"),
-            "unexpected message: {msg}"
-        );
+        match result {
+            Ok(ExiftoolResult::Warning(stderr)) => {
+                assert!(stderr.contains("File not found") || stderr.contains("nonexistent"),
+                    "unexpected warning: {stderr}");
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("exiftool") || msg.contains("Failed to spawn"),
+                    "unexpected error: {msg}"
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]
