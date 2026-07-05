@@ -1,15 +1,15 @@
 use crate::media::types::MediaFile;
 use crate::takeout::catalog::MatchedAsset;
 
-/// Scan matched HEIC/HEIF assets for a corresponding MOV file among the remaining
-/// unmatched media, and pair them as Live Photos.
+/// Scan matched HEIC/HEIF assets for a corresponding video file (MOV or MP4) among
+/// the remaining unmatched media, and pair them as Live Photos.
 ///
-/// - The MOV must share the same base filename and reside in the same directory as
+/// - The video must share the same base filename and reside in the same directory as
 ///   the HEIC/HEIF.
-/// - The MOV inherits the HEIC's metadata as a new `MatchedAsset` (matcher:
+/// - The video inherits the HEIC's metadata as a new `MatchedAsset` (matcher:
 ///   `"livephoto"`).
-/// - The HEIC's `livephoto_partner` field is set to point to the MOV.
-/// - Paired MOVs are removed from `remaining_media`.
+/// - The HEIC's `livephoto_partner` field is set to point to the video.
+/// - Paired videos are removed from `remaining_media`.
 pub fn find_livephoto_pairs(
     matched: &mut Vec<MatchedAsset>,
     remaining_media: &mut Vec<(String, MediaFile)>,
@@ -22,27 +22,29 @@ pub fn find_livephoto_pairs(
             continue;
         }
 
-        // Look for a MOV in the same directory with the same base name.
+        // Look for a video file (MOV or MP4) in the same directory with the same base name.
+        // Google Takeout exports Live Photo videos as either MOV or MP4.
         let dir = mf.path.parent();
         let base = &mf.base_name;
 
-        if let Some(idx) = remaining_media.iter().position(|(_, mov)| {
-            mov.extension.to_lowercase() == "mov"
-                && mov.base_name == *base
-                && mov.path.parent() == dir
+        if let Some(idx) = remaining_media.iter().position(|(_, video)| {
+            let ext = video.extension.to_lowercase();
+            (ext == "mov" || ext == "mp4")
+                && video.base_name == *base
+                && video.path.parent() == dir
         }) {
-            let (_, mov_file) = remaining_media.remove(idx);
+            let (_, video_file) = remaining_media.remove(idx);
 
-            // MOV inherits the HEIC's metadata as its own matched asset.
+            // Video inherits the HEIC's metadata as its own matched asset.
             matched.push(MatchedAsset {
-                file: mov_file.clone(),
+                file: video_file.clone(),
                 metadata: matched[i].metadata.clone(),
                 matcher_used: "livephoto".to_string(),
                 livephoto_partner: None,
             });
 
             // Point the HEIC entry at its live-photo partner.
-            matched[i].livephoto_partner = Some(mov_file);
+            matched[i].livephoto_partner = Some(video_file);
         }
     }
 }
@@ -166,6 +168,61 @@ mod tests {
         let mut remaining = vec![(
             "Album1/photo".to_string(),
             media("Album1/photo.MOV"),
+        )];
+
+        find_livephoto_pairs(&mut matched, &mut remaining);
+
+        assert!(matched[0].livephoto_partner.is_some());
+        assert_eq!(matched.len(), 2);
+    }
+
+    #[test]
+    fn test_heic_mp4_pairing() {
+        // Google Takeout often exports Live Photo videos as MP4 instead of MOV.
+        // HEIC + MP4 pairs must also be recognised.
+        let mut matched = vec![MatchedAsset {
+            file: media("Album1/photo.HEIC"),
+            metadata: GoogleMetaData::default(),
+            matcher_used: "matchFastTrack".to_string(),
+            livephoto_partner: None,
+        }];
+
+        let mut remaining = vec![(
+            "Album1/photo".to_string(),
+            media("Album1/photo.MP4"),
+        )];
+
+        find_livephoto_pairs(&mut matched, &mut remaining);
+
+        assert!(matched[0].livephoto_partner.is_some());
+        assert_eq!(
+            matched[0]
+                .livephoto_partner
+                .as_ref()
+                .unwrap()
+                .extension
+                .to_lowercase(),
+            "mp4"
+        );
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[1].matcher_used, "livephoto");
+        assert_eq!(matched[1].file.extension.to_lowercase(), "mp4");
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn test_heif_mp4_pairing() {
+        // HEIF + MP4 should also work.
+        let mut matched = vec![MatchedAsset {
+            file: media("Album1/photo.HEIF"),
+            metadata: GoogleMetaData::default(),
+            matcher_used: "matchFastTrack".to_string(),
+            livephoto_partner: None,
+        }];
+
+        let mut remaining = vec![(
+            "Album1/photo".to_string(),
+            media("Album1/photo.MP4"),
         )];
 
         find_livephoto_pairs(&mut matched, &mut remaining);

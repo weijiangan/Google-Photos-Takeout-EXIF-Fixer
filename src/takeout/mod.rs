@@ -314,7 +314,7 @@ impl Takeout {
         let total = catalog.matched_files.len();
 
         // ---- metadata writing ----
-        // Track MOV files already written as live-photo partners so we
+        // Track video files already written as live-photo partners so we
         // don't write them twice (they also appear as separate
         // MatchedAsset entries with matcher_used = "livephoto").
         let mut written_partners: std::collections::HashSet<std::path::PathBuf> =
@@ -322,7 +322,7 @@ impl Takeout {
         let mut write_idx = 0usize;
 
         for asset in catalog.matched_files.iter() {
-            // Skip MOV entries that were already written as a partner.
+            // Skip video entries that were already written as a partner.
             if written_partners.contains(&asset.file.path) {
                 continue;
             }
@@ -718,6 +718,81 @@ mod tests {
 
         // Cleanup
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    // === end-to-end Live Photo test ===
+
+    #[test]
+    fn test_process_live_photo_heic_mp4() {
+        // Simulates the exact edge case: HEIC + MP4 with the same basename
+        // in the same directory, plus a JSON sidecar for the HEIC.
+        // - Must NOT be flagged as duplicates
+        // - HEIC must match its JSON
+        // - MP4 must be paired as livephoto_partner
+        let id = std::sync::atomic::AtomicU32::new(0)
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_livephoto_e2e_{id}"));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let json = r#"{"title":"test","photoTakenTime":{"timestamp":"1710000000"}}"#;
+
+        // Live Photo: HEIC + MP4 with same basename + JSON sidecar for the HEIC.
+        std::fs::write(test_dir.join("IMG_9525.HEIC.json"), json).unwrap();
+        std::fs::write(test_dir.join("IMG_9525.HEIC"), b"fake heic").unwrap();
+        std::fs::write(test_dir.join("IMG_9525.MP4"), b"fake mp4 video").unwrap();
+
+        let takeout = Takeout::new(test_dir.clone());
+        let result = takeout
+            .process(&test_dir, true, false)
+            .expect("process should succeed");
+
+        // No duplicates — HEIC and MP4 are different files (Live Photo pair).
+        assert_eq!(
+            result.stats.duplicates, 0,
+            "Live Photo pairs must not be flagged as duplicates"
+        );
+
+        // The HEIC should be matched (fast-track via its JSON sidecar).
+        // The MP4 should be paired as a livephoto_partner, giving 2 matched assets.
+        assert_eq!(result.stats.matched, 2, "Expected 2 matched (HEIC + MP4 partner)");
+
+        assert_eq!(result.stats.total_json, 1);
+        // Both HEIC and MP4 should be counted as media files.
+        assert_eq!(result.stats.total_media, 2);
+
+        // Find the HEIC asset and verify its livephoto_partner is the MP4.
+        let heic_asset = result
+            .matched
+            .iter()
+            .find(|m| m.file.extension.to_lowercase() == "heic")
+            .expect("HEIC asset should be matched");
+        assert_eq!(heic_asset.matcher_used, "matchFastTrack");
+        assert!(
+            heic_asset.livephoto_partner.is_some(),
+            "HEIC must have a livephoto_partner"
+        );
+        let partner = heic_asset.livephoto_partner.as_ref().unwrap();
+        assert_eq!(
+            partner.extension.to_lowercase(),
+            "mp4",
+            "Live Photo partner must be MP4"
+        );
+        assert_eq!(partner.base_name, "IMG_9525");
+
+        // Find the MP4 matched asset (added by livephoto pairing).
+        let mp4_asset = result
+            .matched
+            .iter()
+            .find(|m| m.file.extension.to_lowercase() == "mp4")
+            .expect("MP4 should be added as matched asset");
+        assert_eq!(mp4_asset.matcher_used, "livephoto");
+        // MP4 inherits HEIC's metadata.
+        assert!(mp4_asset.metadata.photo_taken_time.is_some());
+
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 
     // === idempotency test ===
