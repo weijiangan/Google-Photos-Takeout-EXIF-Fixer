@@ -6,6 +6,7 @@ use gphotos_takeout_tool::metadata::compare::{self, AssetComparison, ComparisonS
 use gphotos_takeout_tool::metadata::exiftool;
 use gphotos_takeout_tool::takeout::catalog::MatchedAsset;
 use gphotos_takeout_tool::takeout::Takeout;
+use serde::Serialize;
 use tracing::info;
 
 /// Maximum number of matched / comparison items to print before collapsing.
@@ -66,6 +67,17 @@ fn main() {
         match gphotos_takeout_tool::report::export_csv(&result.matched, csv_path) {
             Ok(()) => info!("CSV exported to {}", csv_path.display()),
             Err(e) => tracing::error!("Failed to export CSV: {e}"),
+        }
+    }
+
+    // ---- Live Photo JSON export ----
+    if let Some(ref json_path) = config.live_photo_json {
+        match export_live_photo_json(&result.matched, json_path) {
+            Ok(count) => info!(
+                "Live Photo JSON ({count} pairs) exported to {}",
+                json_path.display(),
+            ),
+            Err(e) => tracing::error!("Failed to export Live Photo JSON: {e}"),
         }
     }
 
@@ -386,4 +398,49 @@ fn print_summary(
         println!("══════════════════════════════════════════════");
     }
     println!();
+}
+
+// ---------------------------------------------------------------------------
+// Live Photo JSON export
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct LivePhotoPair {
+    still: String,
+    video: String,
+}
+
+#[derive(Serialize)]
+struct LivePhotoExport {
+    live_photos: Vec<LivePhotoPair>,
+}
+
+fn export_live_photo_json(
+    matched: &[MatchedAsset],
+    path: &std::path::Path,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let pairs: Vec<LivePhotoPair> = matched
+        .iter()
+        .filter(|m| m.livephoto_partner.is_some())
+        .map(|m| LivePhotoPair {
+            still: m.file.path.to_string_lossy().to_string(),
+            video: m
+                .livephoto_partner
+                .as_ref()
+                .unwrap()
+                .path
+                .to_string_lossy()
+                .to_string(),
+        })
+        .collect();
+
+    let count = pairs.len();
+    let export = LivePhotoExport {
+        live_photos: pairs,
+    };
+
+    let json = serde_json::to_string_pretty(&export)?;
+    std::fs::write(path, json)?;
+
+    Ok(count)
 }

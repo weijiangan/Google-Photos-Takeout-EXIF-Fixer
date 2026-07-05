@@ -22,6 +22,10 @@ pub struct Config {
     #[arg(long)]
     pub export_csv: Option<PathBuf>,
 
+    /// Export Live Photo pairs to a JSON file (still → video mapping)
+    #[arg(long)]
+    pub live_photo_json: Option<PathBuf>,
+
     /// Compare existing EXIF with JSON sidecar values (implies --dry-run)
     #[arg(long, default_value_t = false)]
     pub compare: bool,
@@ -60,6 +64,7 @@ mod tests {
             dry_run: true,
             log: "info".to_string(),
             export_csv: None,
+            live_photo_json: None,
             compare: false,
             conflicts_only: false,
         };
@@ -73,6 +78,7 @@ mod tests {
             dry_run: true,
             log: "info".to_string(),
             export_csv: None,
+            live_photo_json: None,
             compare: false,
             conflicts_only: false,
         };
@@ -86,6 +92,7 @@ mod tests {
             dry_run: true,
             log: "invalid".to_string(),
             export_csv: None,
+            live_photo_json: None,
             compare: false,
             conflicts_only: false,
         };
