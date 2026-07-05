@@ -114,65 +114,65 @@ fn print_comparisons(
     println!("══════════════════════════════════════════════");
     println!();
 
+    // ---- collect all file paths (main + live-photo partners) ----
+    let mut all_paths: Vec<&std::path::Path> = Vec::with_capacity(total + total / 4);
+    for asset in &result.matched {
+        all_paths.push(&asset.file.path);
+        if let Some(ref partner) = asset.livephoto_partner {
+            all_paths.push(&partner.path);
+        }
+    }
+
+    // ---- single batch exiftool read ----
+    let t_exif = Instant::now();
+    let exif_map = match exiftool::read_existing_metadata_batch(&all_paths) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Error reading EXIF: {}", e);
+            process::exit(1);
+        }
+    };
+    let total_exiftool_ms = t_exif.elapsed().as_millis() as u64;
+
     // ---- build comparisons ----
     let mut comparisons: Vec<AssetComparison> = Vec::with_capacity(total);
-    let mut total_exiftool_ms: u64 = 0;
     let mut total_compare_ms: u64 = 0;
-    let mut exiftool_calls: u64 = 0;
 
     for asset in &result.matched {
-        let t_exif = Instant::now();
-        match exiftool::read_existing_metadata(&asset.file.path) {
-            Ok(existing) => {
-                let exif_ms = t_exif.elapsed().as_millis() as u64;
-                total_exiftool_ms += exif_ms;
-                exiftool_calls += 1;
-
-                let t_cmp = Instant::now();
-                let mut cmp = compare::build_comparison(
-                    &asset.file.path,
-                    &existing,
-                    &asset.metadata,
-                    &asset.matcher_used,
-                );
-                total_compare_ms += t_cmp.elapsed().as_millis() as u64;
-
-                // Live-photo partner
-                if let Some(ref partner) = asset.livephoto_partner {
-                    let t_partner = Instant::now();
-                    match exiftool::read_existing_metadata(&partner.path) {
-                        Ok(partner_exif) => {
-                            total_exiftool_ms += t_partner.elapsed().as_millis() as u64;
-                            exiftool_calls += 1;
-                            cmp.livephoto_partner = Some(Box::new(
-                                compare::build_comparison(
-                                    &partner.path,
-                                    &partner_exif,
-                                    &asset.metadata,
-                                    "livephoto",
-                                ),
-                            ));
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Could not read EXIF from live-photo partner {}: {}",
-                                partner.path.display(),
-                                e,
-                            );
-                        }
-                    }
-                }
-                comparisons.push(cmp);
-            }
-            Err(e) => {
-                total_exiftool_ms += t_exif.elapsed().as_millis() as u64;
+        let existing = match exif_map.get(&asset.file.path) {
+            Some(e) => e.clone(),
+            None => {
                 tracing::warn!(
-                    "Could not read EXIF from {}: {}",
+                    "No EXIF data returned for {}",
                     asset.file.path.display(),
-                    e,
                 );
+                continue;
+            }
+        };
+
+        let t_cmp = Instant::now();
+        let mut cmp = compare::build_comparison(
+            &asset.file.path,
+            &existing,
+            &asset.metadata,
+            &asset.matcher_used,
+        );
+
+        // Live-photo partner
+        if let Some(ref partner) = asset.livephoto_partner {
+            if let Some(partner_exif) = exif_map.get(&partner.path) {
+                cmp.livephoto_partner = Some(Box::new(
+                    compare::build_comparison(
+                        &partner.path,
+                        partner_exif,
+                        &asset.metadata,
+                        "livephoto",
+                    ),
+                ));
             }
         }
+        total_compare_ms += t_cmp.elapsed().as_millis() as u64;
+        comparisons.push(cmp);
     }
 
     // ---- conflicts-only filter ----
@@ -232,15 +232,11 @@ fn print_comparisons(
     // ---- timing report ----
     let total_wall = elapsed_process.as_secs_f64()
         + (total_exiftool_ms as f64 / 1000.0);
-    let avg_exif = if exiftool_calls > 0 {
-        total_exiftool_ms as f64 / exiftool_calls as f64
-    } else {
-        0.0
-    };
+    let batch_files = all_paths.len();
     println!("── Timing ────────────────────────────────────");
     println!("  Catalog + matching:  {:>8.1}s", elapsed_process.as_secs_f64());
-    println!("  exiftool reads:      {:>8.1}s  ({} calls, avg {:.0}ms each)",
-        total_exiftool_ms as f64 / 1000.0, exiftool_calls, avg_exif);
+    println!("  exiftool (batch):    {:>8.1}s  ({} files in 1 call)",
+        total_exiftool_ms as f64 / 1000.0, batch_files);
     println!("  Compare/build:       {:>8.1}ms", total_compare_ms);
     println!("  Total wall:          {:>8.1}s", total_wall);
     println!();

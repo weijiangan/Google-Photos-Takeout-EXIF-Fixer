@@ -222,6 +222,110 @@ pub fn read_existing_metadata(file_path: &Path) -> Result<ExistingExif> {
     Ok(parse_exiftool_read_output(&stdout))
 }
 
+/// Read EXIF metadata from multiple files in a single exiftool invocation.
+///
+/// Spawns `exiftool -n -json -DateTimeOriginal -GPSLatitude -GPSLongitude
+/// -GPSAltitude <file1> <file2> ...` and returns a map from file path to
+/// [`ExistingExif`].  Files that exiftool cannot read are omitted from
+/// the map (logged as warnings).
+///
+/// This is dramatically faster than calling [`read_existing_metadata`]
+/// per file because exiftool's Perl startup cost is paid only once.
+pub fn read_existing_metadata_batch(
+    paths: &[&Path],
+) -> Result<std::collections::HashMap<std::path::PathBuf, ExistingExif>> {
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut cmd = Command::new("exiftool");
+    cmd.arg("-n")
+        .arg("-json")
+        .arg("-DateTimeOriginal")
+        .arg("-GPSLatitude")
+        .arg("-GPSLongitude")
+        .arg("-GPSAltitude");
+    for p in paths {
+        cmd.arg(p.as_os_str());
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| AppError::Execution(format!("Failed to spawn exiftool: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Execution(format!(
+            "exiftool batch read failed: {}",
+            stderr.trim(),
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_exiftool_json_output(&stdout)
+}
+
+/// Deserialisation target for `exiftool -n -json` output.
+#[derive(Debug, serde::Deserialize)]
+struct ExifJsonRecord {
+    #[serde(rename = "SourceFile")]
+    #[allow(dead_code)]
+    source_file: String,
+    #[serde(rename = "DateTimeOriginal")]
+    date_time_original: Option<serde_json::Value>,
+    #[serde(rename = "GPSLatitude")]
+    gps_latitude: Option<serde_json::Value>,
+    #[serde(rename = "GPSLongitude")]
+    gps_longitude: Option<serde_json::Value>,
+    #[serde(rename = "GPSAltitude")]
+    gps_altitude: Option<serde_json::Value>,
+}
+
+/// Parse `exiftool -n -json` output (a JSON array) into a path→Exif map.
+fn parse_exiftool_json_output(
+    json: &str,
+) -> Result<std::collections::HashMap<std::path::PathBuf, ExistingExif>> {
+    use std::collections::HashMap;
+
+    let records: Vec<ExifJsonRecord> =
+        serde_json::from_str(json).map_err(|e| AppError::Parse(e.to_string()))?;
+
+    let mut map = HashMap::with_capacity(records.len());
+    for rec in records {
+        let path = std::path::PathBuf::from(&rec.source_file);
+        let exif = ExistingExif {
+            datetime_original: json_number_to_i64(&rec.date_time_original),
+            gps_latitude: json_number_to_f64(&rec.gps_latitude),
+            gps_longitude: json_number_to_f64(&rec.gps_longitude),
+            gps_altitude: json_number_to_f64(&rec.gps_altitude),
+        };
+        map.insert(path, exif);
+    }
+    Ok(map)
+}
+
+/// Convert a `serde_json::Value` that is either a number or a numeric
+/// string to `i64`.  exiftool `-n -json` produces numbers, but some
+/// versions emit strings — handle both.
+fn json_number_to_i64(v: &Option<serde_json::Value>) -> Option<i64> {
+    match v {
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        Some(serde_json::Value::String(s)) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn json_number_to_f64(v: &Option<serde_json::Value>) -> Option<f64> {
+    match v {
+        Some(serde_json::Value::Number(n)) => n.as_f64(),
+        Some(serde_json::Value::String(s)) => s.parse().ok(),
+        _ => None,
+    }
+}
+
 /// Parse exiftool's `-n` output into an [`ExistingExif`] struct.
 ///
 /// Expected format (one tag per line, numeric values thanks to `-n`):
