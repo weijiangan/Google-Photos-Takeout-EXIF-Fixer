@@ -138,6 +138,65 @@ pub fn build_comparison(
     }
 }
 
+/// Build exiftool arguments from a comparison, only for fields that actually
+/// differ (`WouldAdd` or `WouldChange`).  Fields that already match
+/// (`NoChange`) are skipped — no redundant writes.
+///
+/// Always includes `-overwrite_original` and the file path.
+pub fn build_exiftool_args_from_comparison(cmp: &AssetComparison) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    args.push("-overwrite_original".to_string());
+
+    for field in &cmp.fields {
+        if field.status == ComparisonStatus::NoChange {
+            continue;
+        }
+        match field.field_name.as_str() {
+            "DateTimeOriginal" => {
+                if let Some(ref w) = field.would_write {
+                    args.push(format!("-DateTimeOriginal={w}"));
+                    args.push(format!("-DateTimeDigitized={w}"));
+                    args.push(format!("-DateTime={w}"));
+                }
+            }
+            "GPSLatitude" => {
+                if let Some(ref w) = field.would_write {
+                    // Format: "37.774900 N" → value + ref
+                    let parts: Vec<&str> = w.split_whitespace().collect();
+                    if let Some(val) = parts.first() {
+                        args.push(format!("-GPSLatitude={val}"));
+                    }
+                    if let Some(r) = parts.get(1) {
+                        args.push(format!("-GPSLatitudeRef={r}"));
+                    }
+                }
+            }
+            "GPSLongitude" => {
+                if let Some(ref w) = field.would_write {
+                    let parts: Vec<&str> = w.split_whitespace().collect();
+                    if let Some(val) = parts.first() {
+                        args.push(format!("-GPSLongitude={val}"));
+                    }
+                    if let Some(r) = parts.get(1) {
+                        args.push(format!("-GPSLongitudeRef={r}"));
+                    }
+                }
+            }
+            "GPSAltitude" => {
+                if let Some(ref w) = field.would_write {
+                    // Format: "16/1m m" → strip trailing " m"
+                    let val = w.strip_suffix(" m").unwrap_or(w);
+                    args.push(format!("-GPSAltitude={val}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    args.push(cmp.file_path.to_string_lossy().into_owned());
+    args
+}
+
 /// Compare a single numeric GPS field, formatting both existing and
 /// would-write values with the same display function.
 ///

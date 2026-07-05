@@ -168,6 +168,83 @@ pub fn write_to_file(
     result
 }
 
+/// Result of a batch write operation — `(succeeded_count, failed_entries)`.
+/// Each failed entry is `(file_path, error_message)`.
+pub type BatchWriteResult = (usize, Vec<(String, String)>);
+
+/// Write metadata to multiple files in a single exiftool invocation.
+///
+/// Feeds arguments to exiftool via stdin (`-@ -`) with `-execute` separators
+/// so all files are processed in one Perl session — no per-file startup overhead.
+pub fn write_metadata_batch(
+    operations: &[(std::path::PathBuf, Vec<String>)],
+) -> Result<BatchWriteResult> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if operations.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    // Build argfile content with -execute separators between file blocks.
+    let mut stdin_content = String::new();
+    for (i, (_path, args)) in operations.iter().enumerate() {
+        for arg in args {
+            stdin_content.push_str(arg);
+            stdin_content.push('\n');
+        }
+        if i + 1 < operations.len() {
+            stdin_content.push_str("-execute\n");
+        }
+    }
+
+    let mut child = Command::new("exiftool")
+        .arg("-@")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Execution(format!("Failed to spawn exiftool: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_content.as_bytes())
+            .map_err(|e| AppError::Execution(format!("Failed to write to exiftool stdin: {e}")))?;
+        // stdin is dropped here → closes the pipe → exiftool starts processing
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| AppError::Execution(format!("Failed to wait on exiftool: {e}")))?;
+
+    let mut succeeded = 0usize;
+    let mut failed: Vec<(String, String)> = Vec::new();
+
+    for (path, _args) in operations {
+        match output.status.code() {
+            Some(0) => {
+                succeeded += 1;
+            }
+            Some(1) => {
+                succeeded += 1;
+                failed.push((
+                    path.to_string_lossy().into_owned(),
+                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                ));
+            }
+            _ => {
+                failed.push((
+                    path.to_string_lossy().into_owned(),
+                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok((succeeded, failed))
+}
+
 // ---------------------------------------------------------------------------
 // Reading existing EXIF metadata (for --compare mode)
 // ---------------------------------------------------------------------------

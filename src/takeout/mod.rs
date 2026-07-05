@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::metadata::exiftool::{self, ExiftoolResult, write_to_file};
+use crate::metadata::compare::{self, ComparisonStatus};
+use crate::metadata::exiftool::{
+    self, read_existing_metadata_batch, write_metadata_batch,
+};
 
 /// Kind of file discovered during directory walking
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,34 +234,6 @@ pub struct ProcessingResult {
     pub writes_failed: Vec<WriteError>,
 }
 
-/// record a write outcome in the tracking counters.
-fn record_write_result(
-    path: &Path,
-    result: crate::errors::Result<ExiftoolResult>,
-    succeeded: &mut usize,
-    warned: &mut usize,
-    failed: &mut Vec<WriteError>,
-) {
-    match result {
-        Ok(ExiftoolResult::Success) => {
-            *succeeded += 1;
-        }
-        Ok(ExiftoolResult::Warning(msg)) => {
-            *warned += 1;
-            failed.push(WriteError {
-                file: path.to_string_lossy().into_owned(),
-                error: msg,
-            });
-        }
-        Err(e) => {
-            failed.push(WriteError {
-                file: path.to_string_lossy().into_owned(),
-                error: e.to_string(),
-            });
-        }
-    }
-}
-
 impl Takeout {
     /// Run the complete takeout processing pipeline.
     ///
@@ -271,9 +246,10 @@ impl Takeout {
         input_dir: &Path,
         dry_run: bool,
         compare: bool,
+        write_diff_only: bool,
     ) -> crate::errors::Result<ProcessingResult> {
-        // If comparing, bail early when exiftool isn't installed.
-        if compare {
+        // If comparing or diff-only writing, exiftool must be installed.
+        if compare || write_diff_only {
             exiftool::check_exiftool_installed()?;
         }
 
@@ -308,26 +284,23 @@ impl Takeout {
             });
         }
 
-        let mut writes_succeeded = 0usize;
-        let mut writes_warned = 0usize;
-        let mut writes_failed: Vec<WriteError> = Vec::new();
-        let total = catalog.matched_files.len();
-
-        // ---- metadata writing ----
-        // Track video files already written as live-photo partners so we
-        // don't write them twice (they also appear as separate
-        // MatchedAsset entries with matcher_used = "livephoto").
+        // ---- collect files (skip already-written live-photo partners) ----
         let mut written_partners: std::collections::HashSet<std::path::PathBuf> =
             std::collections::HashSet::new();
-        let mut write_idx = 0usize;
-
+        let mut write_queue: Vec<&catalog::MatchedAsset> = Vec::new();
         for asset in catalog.matched_files.iter() {
-            // Skip video entries that were already written as a partner.
             if written_partners.contains(&asset.file.path) {
                 continue;
             }
+            if asset.livephoto_partner.is_some() {
+                written_partners.insert(asset.livephoto_partner.as_ref().unwrap().path.clone());
+            }
+            write_queue.push(asset);
+        }
 
-            if dry_run {
+        if dry_run {
+            let mut write_idx = 0usize;
+            for asset in &write_queue {
                 let args =
                     exiftool::build_exiftool_args(&asset.metadata, &asset.file.path);
                 write_idx += 1;
@@ -335,7 +308,7 @@ impl Takeout {
                     "[DRY RUN] Would write metadata to {}  ({}/{})",
                     asset.file.path.display(),
                     write_idx,
-                    total,
+                    write_queue.len(),
                 );
                 if let Some(ref partner) = asset.livephoto_partner {
                     tracing::info!(
@@ -344,38 +317,121 @@ impl Takeout {
                     );
                 }
                 tracing::debug!("[DRY RUN] exiftool args: {:?}", args);
-                continue;
             }
 
-            write_idx += 1;
-            tracing::info!("Writing metadata: {}/{}", write_idx, total);
+            return Ok(ProcessingResult {
+                matched: catalog.matched_files,
+                duplicates: catalog.duplicates,
+                unmatched_jsons: catalog.unmatched_jsons,
+                unmatched_media: catalog.unmatched_media,
+                stats,
+                writes_succeeded: 0,
+                writes_warned: 0,
+                writes_failed: Vec::new(),
+            });
+        }
 
-            // Write the main file.
-            let result = write_to_file(&asset.metadata, &asset.file.path);
-            record_write_result(
+        // ---- batch-read existing EXIF ----
+        let mut all_paths: Vec<&Path> = Vec::new();
+        for asset in &write_queue {
+            all_paths.push(&asset.file.path);
+            if let Some(ref partner) = asset.livephoto_partner {
+                all_paths.push(&partner.path);
+            }
+        }
+        let exif_map = read_existing_metadata_batch(&all_paths)?;
+
+        // ---- build batch operations ----
+        let mut writes_succeeded = 0usize;
+        let writes_warned = 0usize;
+        let mut writes_failed: Vec<WriteError> = Vec::new();
+        let mut batch_ops: Vec<(std::path::PathBuf, Vec<String>)> = Vec::new();
+        let mut skipped = 0usize;
+
+        for asset in &write_queue {
+            let existing = match exif_map.get(&asset.file.path) {
+                Some(e) => e.clone(),
+                None => {
+                    tracing::warn!(
+                        "No EXIF data returned for {} — skipping",
+                        asset.file.path.display(),
+                    );
+                    continue;
+                }
+            };
+
+            let cmp = compare::build_comparison(
                 &asset.file.path,
-                result,
-                &mut writes_succeeded,
-                &mut writes_warned,
-                &mut writes_failed,
+                &existing,
+                &asset.metadata,
+                &asset.matcher_used,
             );
 
-            // Write the live-photo partner MOV if present.
-            if let Some(ref partner) = asset.livephoto_partner {
-                tracing::info!(
-                    "  + live-photo partner: {}",
-                    partner.path.display(),
-                );
-                let result = write_to_file(&asset.metadata, &partner.path);
-                record_write_result(
-                    &partner.path,
-                    result,
-                    &mut writes_succeeded,
-                    &mut writes_warned,
-                    &mut writes_failed,
-                );
-                written_partners.insert(partner.path.clone());
+            let has_diff = cmp
+                .fields
+                .iter()
+                .any(|f| f.status == ComparisonStatus::WouldAdd || f.status == ComparisonStatus::WouldChange);
+
+            if write_diff_only && !has_diff {
+                skipped += 1;
+            } else {
+                batch_ops.push((
+                    asset.file.path.clone(),
+                    compare::build_exiftool_args_from_comparison(&cmp),
+                ));
             }
+
+            // Live-photo partner
+            if let Some(ref partner) = asset.livephoto_partner {
+                let partner_existing = match exif_map.get(&partner.path) {
+                    Some(e) => e.clone(),
+                    None => continue,
+                };
+                let partner_cmp = compare::build_comparison(
+                    &partner.path,
+                    &partner_existing,
+                    &asset.metadata,
+                    "livephoto",
+                );
+                let partner_has_diff = partner_cmp
+                    .fields
+                    .iter()
+                    .any(|f| f.status == ComparisonStatus::WouldAdd || f.status == ComparisonStatus::WouldChange);
+
+                if write_diff_only && !partner_has_diff {
+                    // partner is identical — skip
+                } else {
+                    batch_ops.push((
+                        partner.path.clone(),
+                        compare::build_exiftool_args_from_comparison(&partner_cmp),
+                    ));
+                }
+            }
+        }
+
+        // ---- batch write ----
+        if !batch_ops.is_empty() {
+            if skipped > 0 {
+                tracing::info!(
+                    "Writing metadata to {} files ({} unmodified skipped)",
+                    batch_ops.len(),
+                    skipped,
+                );
+            } else {
+                tracing::info!("Writing metadata to {} files", batch_ops.len());
+            }
+
+            let (succ, fail) = write_metadata_batch(&batch_ops)?;
+            writes_succeeded = succ;
+            writes_failed = fail
+                .into_iter()
+                .map(|(file, error)| WriteError { file, error })
+                .collect();
+        } else if write_diff_only {
+            tracing::info!(
+                "All {} files are unmodified — nothing to write.",
+                write_queue.len(),
+            );
         }
 
         Ok(ProcessingResult {
@@ -693,7 +749,7 @@ mod tests {
         .unwrap();
 
         let takeout = Takeout::new(test_dir.clone());
-        let result = takeout.process(&test_dir, true, false) // dry_run — exiftool may not be installed
+        let result = takeout.process(&test_dir, true, false, false) // dry_run — exiftool may not be installed
             .expect("process should succeed");
 
         // Stats
@@ -746,7 +802,7 @@ mod tests {
 
         let takeout = Takeout::new(test_dir.clone());
         let result = takeout
-            .process(&test_dir, true, false)
+            .process(&test_dir, true, false, false)
             .expect("process should succeed");
 
         // No duplicates — HEIC and MP4 are different files (Live Photo pair).
@@ -816,10 +872,10 @@ mod tests {
         std::fs::write(test_dir.join("DSC_0101(1).JPG"), b"jpg").unwrap();
 
         let first = Takeout::new(test_dir.clone())
-            .process(&test_dir, true, false)
+            .process(&test_dir, true, false, false)
             .expect("first run");
         let second = Takeout::new(test_dir.clone())
-            .process(&test_dir, true, false)
+            .process(&test_dir, true, false, false)
             .expect("second run");
 
         // Matched count must be identical.

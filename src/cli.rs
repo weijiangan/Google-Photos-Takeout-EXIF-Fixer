@@ -34,6 +34,10 @@ pub struct Config {
     /// (existing value differs from what the JSON would write)
     #[arg(long, default_value_t = false)]
     pub conflicts_only: bool,
+
+    /// Only write values that differ from existing EXIF (batch-reads first)
+    #[arg(long, default_value_t = false)]
+    pub write_diff_only: bool,
 }
 
 impl Config {
@@ -67,6 +71,7 @@ mod tests {
             live_photo_json: None,
             compare: false,
             conflicts_only: false,
+            write_diff_only: false,
         };
         assert!(config.validate().is_err());
     }
@@ -81,6 +86,7 @@ mod tests {
             live_photo_json: None,
             compare: false,
             conflicts_only: false,
+            write_diff_only: false,
         };
         assert!(config.validate().is_ok());
     }
@@ -95,6 +101,7 @@ mod tests {
             live_photo_json: None,
             compare: false,
             conflicts_only: false,
+            write_diff_only: false,
         };
         assert!(config.validate().is_err());
     }

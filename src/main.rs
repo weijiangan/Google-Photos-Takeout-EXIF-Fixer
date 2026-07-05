@@ -49,7 +49,7 @@ fn main() {
     // Build catalog, match JSON sidecars, and optionally write metadata.
     let t_process = Instant::now();
     let takeout = Takeout::new(config.input.clone());
-    let result = match takeout.process(&config.input, dry_run, config.compare) {
+    let result = match takeout.process(&config.input, dry_run, config.compare, config.write_diff_only) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Error processing takeout: {}", e);
