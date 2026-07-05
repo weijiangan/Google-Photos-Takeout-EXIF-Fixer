@@ -104,6 +104,7 @@ pub fn build_comparison(
                     let ns = if v >= 0.0 { "N" } else { "S" };
                     format!("{:.6} {}", v.abs(), ns)
                 },
+                false, // exact float comparison for lat/lon
             ));
 
             fields.push(compare_gps_field(
@@ -114,6 +115,7 @@ pub fn build_comparison(
                     let ew = if v >= 0.0 { "E" } else { "W" };
                     format!("{:.6} {}", v.abs(), ew)
                 },
+                false, // exact float comparison for lat/lon
             ));
 
             if geo.altitude != 0.0 {
@@ -122,6 +124,7 @@ pub fn build_comparison(
                     existing.gps_altitude,
                     Some(geo.altitude),
                     |v| format!("{} m", gps::format_gps_altitude(v)),
+                    true, // round before comparing — altitude is stored as integer metres
                 ));
             }
         }
@@ -137,17 +140,31 @@ pub fn build_comparison(
 
 /// Compare a single numeric GPS field, formatting both existing and
 /// would-write values with the same display function.
+///
+/// When `round_before_compare` is true, both values are rounded to the
+/// nearest integer before comparing.  This is appropriate for altitude
+/// (stored as integer metres) where exiftool may return slightly
+/// different floating-point representations of the same rational value.
 fn compare_gps_field(
     field_name: &str,
     existing_val: Option<f64>,
     would_write_val: Option<f64>,
     fmt: fn(f64) -> String,
+    round_before_compare: bool,
 ) -> FieldComparison {
     let existing_display = existing_val.map(|v| fmt(v));
     let would_write_display = would_write_val.map(|v| fmt(v));
 
+    fn equal(e: f64, w: f64, round: bool) -> bool {
+        if round {
+            e.round() == w.round()
+        } else {
+            (e - w).abs() < 1e-6
+        }
+    }
+
     let status = match (existing_val, would_write_val) {
-        (Some(e), Some(w)) if (e - w).abs() < 1e-6 => ComparisonStatus::NoChange,
+        (Some(e), Some(w)) if equal(e, w, round_before_compare) => ComparisonStatus::NoChange,
         (Some(_), Some(_)) => ComparisonStatus::WouldChange,
         (None, Some(_)) => ComparisonStatus::WouldAdd,
         _ => ComparisonStatus::NoChange,
