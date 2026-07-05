@@ -15,6 +15,8 @@ use crate::media::types::{MediaFile, SupportedMedia};
 pub struct DirectoryCatalog {
     /// JSON sidecars keyed by base filename (e.g. "photo" → metadata)
     pub jsons: HashMap<String, GoogleMetaData>,
+    /// Absolute on-disk paths for JSON sidecars (same keys as `jsons`).
+    pub json_paths: HashMap<String, PathBuf>,
     /// Media files not yet matched to a JSON sidecar (keyed by base filename)
     pub unmatched_files: HashMap<String, MediaFile>,
     /// Successfully matched asset pairs (ordered)
@@ -200,7 +202,10 @@ impl DirectoryCatalog {
                     // e.g. "Album1/photo.jpg.json" → "Album1/photo.jpg"
                     let key = rel_stem(path, input_dir);
 
-                    catalog.jsons.insert(key, metadata);
+                    catalog.jsons.insert(key.clone(), metadata);
+                    catalog
+                        .json_paths
+                        .insert(key, path.to_path_buf());
                 }
                 _ => {
                     if !SupportedMedia::is_media(&ext_lower) {
@@ -282,6 +287,7 @@ impl DirectoryCatalog {
 
         // Drain the catalog maps so we can work with owned values.
         let json_entries: Vec<(String, GoogleMetaData)> = self.jsons.drain().collect();
+        let json_paths: HashMap<String, PathBuf> = self.json_paths.drain().collect();
         let media_entries: Vec<(String, MediaFile)> =
             self.unmatched_files.drain().collect();
 
@@ -358,9 +364,13 @@ impl DirectoryCatalog {
             }
 
             // Whatever remains after all matchers is genuinely unmatched.
+            // Use the absolute on-disk path so output matches the matched-pairs format.
             for (k, _) in dir_jsons {
-                self.unmatched_jsons
-                    .push(format!("{}.json", filename_from_key(&k)));
+                let path = json_paths
+                    .get(&k)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("{}.json", k));
+                self.unmatched_jsons.push(path);
             }
             all_remaining_media.append(&mut dir_media);
         }
@@ -372,9 +382,11 @@ impl DirectoryCatalog {
         );
 
         // Any media still unmatched after live-photo pairing.
+        // Use the MediaFile's absolute path, matching what print_matched_asset
+        // displays, so matched and unmatched output are consistent.
         for (_, f) in all_remaining_media {
             self.unmatched_media
-                .push(format!("{}.{}", f.base_name, f.extension));
+                .push(f.path.to_string_lossy().to_string());
         }
     }
 }
