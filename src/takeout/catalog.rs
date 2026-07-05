@@ -1,0 +1,820 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use walkdir::WalkDir;
+
+use crate::errors::Result;
+use crate::json::google_meta::GoogleMetaData;
+use crate::matcher;
+use crate::media::types::{MediaFile, SupportedMedia};
+
+/// Catalog of files in a takeout directory, built during `pass_one()` and
+/// progressively refined by duplicate detection, puzzle solving, and live-photo pairing.
+#[derive(Debug, Default)]
+pub struct DirectoryCatalog {
+    /// JSON sidecars keyed by base filename (e.g. "photo" → metadata)
+    pub jsons: HashMap<String, GoogleMetaData>,
+    /// Media files not yet matched to a JSON sidecar (keyed by base filename)
+    pub unmatched_files: HashMap<String, MediaFile>,
+    /// Successfully matched asset pairs (ordered)
+    pub matched_files: Vec<MatchedAsset>,
+    /// Detected duplicates
+    pub duplicates: Vec<DuplicateInfo>,
+    /// JSON sidecars that could not be matched to any media file
+    pub unmatched_jsons: Vec<String>,
+    /// Media files that could not be matched to any JSON sidecar
+    pub unmatched_media: Vec<String>,
+}
+
+/// A media file successfully paired with its JSON metadata.
+#[derive(Debug, Clone)]
+pub struct MatchedAsset {
+    /// The media file
+    pub file: MediaFile,
+    /// Parsed Google Photos metadata from the JSON sidecar
+    pub metadata: GoogleMetaData,
+    /// Which matcher produced the match ("matchFastTrack", "matchNormal", etc.)
+    pub matcher_used: String,
+    /// Paired Live Photo video (MOV), if this is a HEIC/HEIF file with a matching MOV
+    pub livephoto_partner: Option<MediaFile>,
+}
+
+/// Information about a detected duplicate file.
+#[derive(Debug, Clone)]
+pub struct DuplicateInfo {
+    /// Base filename of the original (kept) file
+    pub original: String,
+    /// Base filename of the duplicate (discarded) file
+    pub duplicate: String,
+    /// Reason for marking as duplicate (e.g. "same basename and size in different directories")
+    pub reason: String,
+}
+
+/// Directories to skip entirely during the walk.
+const SKIPPED_DIRS: &[&str] = &["Failed Videos"];
+
+/// Banned file patterns — files whose path contains any of these are skipped.
+const BANNED_PATTERNS: &[&str] = &[".crdownload", ".part", ".tmp"];
+
+/// Album metadata filename to skip (only in subdirectories, not the root).
+const ALBUM_METADATA: &str = "metadata.json";
+
+/// Compute the catalog key for a file path: relative path from `input_dir`,
+/// minus the last `.` extension.
+///
+/// This ensures that files with the same name in different directories get
+/// distinct keys (e.g. `"Album1/photo.jpg"` vs `"Album2/photo.jpg"`).
+fn rel_stem(path: &Path, input_dir: &Path) -> String {
+    let rel = path.strip_prefix(input_dir).unwrap_or(path);
+    let s = rel.to_string_lossy();
+    if let Some(pos) = s.rfind('.') {
+        s[..pos].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Extract just the filename portion from a catalog key.
+///
+/// `"Album1/photo.jpg"` → `"photo.jpg"`, `"photo"` → `"photo"`.
+fn filename_from_key(key: &str) -> &str {
+    Path::new(key)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(key)
+}
+
+/// Extract the directory portion from a catalog key.
+///
+/// `"Album1/photo.jpg"` → `"Album1"`, `"photo"` → `""`.
+fn dir_from_key(key: &str) -> &str {
+    match key.rfind('/') {
+        Some(pos) => &key[..pos],
+        None => "",
+    }
+}
+
+impl DirectoryCatalog {
+    /// First pass: walk the takeout directory, collect JSON sidecars and media files.
+    ///
+    /// - Recursively walks all subdirectories
+    /// - Parses every `.json` file and stores metadata keyed by qualified base name
+    ///   (relative path from `input_dir` minus the last `.` extension)
+    /// - Collects every media file into `unmatched_files` (same key scheme)
+    /// - Skips `metadata.json` in album (non‑root) directories
+    /// - Skips `Failed Videos/` directory entirely
+    /// - Skips files matching banned patterns (`.crdownload`, `.part`, `.tmp`)
+    /// - Skips files with unsupported extensions
+    /// - Tracks local duplicates (same qualified stem in the same directory)
+    pub fn pass_one(input_dir: &Path) -> Result<Self> {
+        let mut catalog = DirectoryCatalog::default();
+
+        // Track files per directory for local duplicate detection:
+        //   directory → (stem → full_path)
+        let mut dir_files: HashMap<PathBuf, HashMap<String, PathBuf>> = HashMap::new();
+
+        let mut processed: u64 = 0;
+        let mut walker = WalkDir::new(input_dir)
+            .follow_links(false)
+            .max_depth(20)
+            .into_iter();
+
+        while let Some(entry) = walker.next() {
+            processed += 1;
+            if processed % 1000 == 0 {
+                tracing::info!(
+                    "Scanning… {} entries processed so far ({} JSON, {} media)",
+                    processed,
+                    catalog.jsons.len(),
+                    catalog.unmatched_files.len(),
+                );
+            }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::error!("Failed to access directory entry: {}", e);
+                    continue;
+                }
+            };
+
+            let path = entry.path();
+
+            // ---- directory handling ----
+            if entry.file_type().is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if SKIPPED_DIRS.contains(&name) {
+                        tracing::warn!("Skipped directory: {} (banned directory)", path.display());
+                        let _ = walker.skip_current_dir();
+                    }
+                }
+                continue;
+            }
+
+            if !entry.file_type().is_file() {
+                continue;
+            }
+
+            // ---- banned-pattern check ----
+            let path_str = path.to_string_lossy();
+            if BANNED_PATTERNS.iter().any(|p| path_str.contains(p)) {
+                tracing::warn!("Skipped file: {} (banned pattern)", path.display());
+                continue;
+            }
+
+            // ---- classify by extension ----
+            let raw_ext = match path.extension().and_then(|e| e.to_str()) {
+                Some(e) => e,
+                None => continue, // no extension → skip
+            };
+            let ext_lower = raw_ext.to_lowercase();
+
+            match ext_lower.as_str() {
+                "json" => {
+                    // Skip metadata.json in album (non-root) directories
+                    if path.file_name().and_then(|n| n.to_str()) == Some(ALBUM_METADATA) {
+                        if path.parent().map(|p| p != input_dir).unwrap_or(false) {
+                            tracing::warn!("Skipped file: {} (album metadata)", path.display());
+                            continue;
+                        }
+                    }
+
+                    let data = match fs::read(path) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            tracing::warn!("Skipped file: {} (read error: {})", path.display(), e);
+                            continue;
+                        }
+                    };
+                    let metadata = match GoogleMetaData::from_json(&data) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            tracing::warn!("Skipped file: {} (parse error: {})", path.display(), e);
+                            continue;
+                        }
+                    };
+
+                    // Key by qualified stem: relative path from input_dir,
+                    // minus the last extension.  This avoids collisions when
+                    // the same filename appears in multiple album directories.
+                    // e.g. "Album1/photo.jpg.json" → "Album1/photo.jpg"
+                    let key = rel_stem(path, input_dir);
+
+                    catalog.jsons.insert(key, metadata);
+                }
+                _ => {
+                    if !SupportedMedia::is_media(&ext_lower) {
+                        // Unsupported extension → skip
+                        continue;
+                    }
+
+                    let file_size = fs::metadata(path)?.len();
+                    let key = rel_stem(path, input_dir);
+
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    let parent = path.parent().unwrap_or(Path::new(""));
+                    let dir_entry = dir_files
+                        .entry(parent.to_path_buf())
+                        .or_insert_with(HashMap::new);
+
+                    // Local duplicate check: same qualified stem in the same directory
+                    if let Some(existing_path) = dir_entry.get(&key) {
+                        catalog.duplicates.push(DuplicateInfo {
+                            original: existing_path.to_string_lossy().into_owned(),
+                            duplicate: path.to_string_lossy().into_owned(),
+                            reason: "same basename in same directory".to_string(),
+                        });
+                    } else {
+                        dir_entry.insert(key.clone(), path.to_path_buf());
+
+                        let media_file = MediaFile {
+                            path: path.to_path_buf(),
+                            base_name: stem,
+                            extension: raw_ext.to_string(),
+                            file_size,
+                        };
+                        catalog.unmatched_files.insert(key, media_file);
+                    }
+                }
+            }
+        }
+
+        Ok(catalog)
+    }
+
+    /// Second pass: apply the 4 matchers in priority order to pair JSON sidecars with
+    /// media files.
+    ///
+    /// Priority order: `fast_track` → `normal` → `forgotten_duplicates` → `edited_name`.
+    ///
+    /// Matching is scoped **per directory** — a JSON sidecar can only match a media file
+    /// in the same directory (because Google Takeout always places sidecars alongside
+    /// their media).
+    ///
+    /// When a match is found the JSON and media are removed from their respective pools;
+    /// remaining entries after all matchers have run are moved to `unmatched_jsons` and
+    /// `unmatched_media`.
+    pub fn solve_puzzle(&mut self) {
+        // ---- cross-directory duplicate detection ----
+        let cross_dups = super::duplicate::detect_duplicates(self);
+        // Remove duplicate files from the unmatched pool (keep the original).
+        let dup_paths: std::collections::HashSet<std::path::PathBuf> = cross_dups
+            .iter()
+            .map(|d| std::path::PathBuf::from(&d.duplicate))
+            .collect();
+        self.unmatched_files
+            .retain(|_, mf| !dup_paths.contains(&mf.path));
+        self.duplicates.extend(cross_dups);
+
+        // Drain the catalog maps so we can work with owned values.
+        let json_entries: Vec<(String, GoogleMetaData)> = self.jsons.drain().collect();
+        let media_entries: Vec<(String, MediaFile)> =
+            self.unmatched_files.drain().collect();
+
+        // Partition by directory so we never match across directory boundaries.
+        let mut json_by_dir: HashMap<String, Vec<(String, GoogleMetaData)>> = HashMap::new();
+        for entry in json_entries {
+            let dir = dir_from_key(&entry.0).to_string();
+            json_by_dir.entry(dir).or_default().push(entry);
+        }
+
+        let mut media_by_dir: HashMap<String, Vec<(String, MediaFile)>> = HashMap::new();
+        for entry in media_entries {
+            let dir = dir_from_key(&entry.0).to_string();
+            media_by_dir.entry(dir).or_default().push(entry);
+        }
+
+        // Collect all directory names (sorted for deterministic results).
+        let mut all_dirs: Vec<String> = json_by_dir
+            .keys()
+            .chain(media_by_dir.keys())
+            .cloned()
+            .collect();
+        all_dirs.sort();
+        all_dirs.dedup();
+
+        // Matchers in priority order (first match wins).
+        let matchers: &[(&str, fn(&str, &str) -> bool)] = &[
+            ("matchFastTrack", matcher::match_fast_track),
+            ("matchNormal", matcher::match_normal),
+            (
+                "matchForgottenDuplicates",
+                matcher::match_forgotten_duplicates,
+            ),
+            ("matchEditedName", matcher::match_edited_name),
+        ];
+
+        let mut all_remaining_media: Vec<(String, MediaFile)> = Vec::new();
+
+        for dir in all_dirs {
+            let mut dir_jsons: Vec<_> = json_by_dir.remove(&dir).unwrap_or_default();
+            let mut dir_media: Vec<_> = media_by_dir.remove(&dir).unwrap_or_default();
+
+            for (matcher_name, matcher_fn) in matchers {
+                let mut remaining_json = Vec::new();
+                let mut remaining_media_all = Vec::new();
+
+                for (json_key, json_meta) in dir_jsons {
+                    let json_name = format!("{}.json", filename_from_key(&json_key));
+
+                    let match_idx = dir_media.iter().position(|(_, mf)| {
+                        let media_name =
+                            format!("{}.{}", mf.base_name, mf.extension);
+                        matcher_fn(&json_name, &media_name)
+                    });
+
+                    if let Some(idx) = match_idx {
+                        let (_, media_file) = dir_media.remove(idx);
+                        self.matched_files.push(MatchedAsset {
+                            file: media_file,
+                            metadata: json_meta,
+                            matcher_used: matcher_name.to_string(),
+                            livephoto_partner: None,
+                        });
+                    } else {
+                        remaining_json.push((json_key, json_meta));
+                    }
+
+                    remaining_media_all.append(&mut dir_media);
+                    dir_media = remaining_media_all;
+                    remaining_media_all = Vec::new();
+                }
+
+                dir_jsons = remaining_json;
+            }
+
+            // Whatever remains after all matchers is genuinely unmatched.
+            for (k, _) in dir_jsons {
+                self.unmatched_jsons
+                    .push(format!("{}.json", filename_from_key(&k)));
+            }
+            all_remaining_media.append(&mut dir_media);
+        }
+
+        // ---- live-photo pairing (HEIC/HEIF + MOV) ----
+        super::livephoto::find_livephoto_pairs(
+            &mut self.matched_files,
+            &mut all_remaining_media,
+        );
+
+        // Any media still unmatched after live-photo pairing.
+        for (_, f) in all_remaining_media {
+            self.unmatched_media
+                .push(format!("{}.{}", f.base_name, f.extension));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_catalog_default() {
+        let catalog = DirectoryCatalog::default();
+        assert!(catalog.jsons.is_empty());
+        assert!(catalog.unmatched_files.is_empty());
+        assert!(catalog.matched_files.is_empty());
+        assert!(catalog.duplicates.is_empty());
+        assert!(catalog.unmatched_jsons.is_empty());
+        assert!(catalog.unmatched_media.is_empty());
+    }
+
+    #[test]
+    fn test_catalog_hashmap_operations() {
+        let mut catalog = DirectoryCatalog::default();
+
+        // Insert a JSON entry
+        catalog
+            .jsons
+            .insert("photo".to_string(), GoogleMetaData::default());
+        assert_eq!(catalog.jsons.len(), 1);
+        assert!(catalog.jsons.contains_key("photo"));
+        assert!(!catalog.jsons.contains_key("nonexistent"));
+
+        // Remove and verify
+        let removed = catalog.jsons.remove("photo");
+        assert!(removed.is_some());
+        assert!(catalog.jsons.is_empty());
+    }
+
+    #[test]
+    fn test_catalog_push_operations() {
+        let mut catalog = DirectoryCatalog::default();
+
+        catalog
+            .unmatched_jsons
+            .push("orphan.json".to_string());
+        catalog
+            .unmatched_media
+            .push("lonely.jpg".to_string());
+        assert_eq!(catalog.unmatched_jsons.len(), 1);
+        assert_eq!(catalog.unmatched_media.len(), 1);
+    }
+
+    // === pass_one integration tests ===
+
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static CATALOG_TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn setup_catalog_test_dir(name: &str) -> PathBuf {
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir = PathBuf::from(tmp).join(format!("gphotos_catalog_{}_{}", name, id));
+        let _ = fs::remove_dir_all(&test_dir);
+
+        fs::create_dir_all(test_dir.join("Album1")).unwrap();
+        fs::create_dir_all(test_dir.join("Album2")).unwrap();
+        fs::create_dir_all(test_dir.join("Album2").join("Failed Videos")).unwrap();
+        fs::create_dir_all(test_dir.join("Photos")).unwrap();
+
+        // Create JSON sidecars (minimal valid Google Takeout JSON)
+        let minimal_json = r#"{"title":"test photo"}"#;
+
+        fs::write(
+            test_dir.join("Album1").join("photo-1234567890123456789.json"),
+            minimal_json,
+        )
+        .unwrap();
+        fs::write(
+            test_dir.join("Album2").join("photo-9876543210987654321.json"),
+            minimal_json,
+        )
+        .unwrap();
+        // A JSON with media extension embedded
+        fs::write(
+            test_dir.join("Photos").join("PXL_20211013_220651983.jpg.json"),
+            minimal_json,
+        )
+        .unwrap();
+
+        // Create media files
+        fs::write(test_dir.join("Album1").join("photo1.jpg"), b"fake jpg").unwrap();
+        fs::write(test_dir.join("Album2").join("photo2.png"), b"fake png").unwrap();
+        fs::write(test_dir.join("Photos").join("photo3.heic"), b"fake heic").unwrap();
+        fs::write(
+            test_dir.join("Photos").join("PXL_20211013_220651983.jpg"),
+            b"fake jpg",
+        )
+        .unwrap();
+
+        // Files that should be skipped
+        fs::write(test_dir.join("Album2").join("metadata.json"), r#"{}"#).unwrap();
+        fs::write(
+            test_dir
+                .join("Album2")
+                .join("Failed Videos")
+                .join("bad.mp4"),
+            b"bad",
+        )
+        .unwrap();
+        fs::write(
+            test_dir.join("Album1").join("download.crdownload"),
+            b"partial",
+        )
+        .unwrap();
+        fs::write(test_dir.join("Album1").join("file.part"), b"partial").unwrap();
+        fs::write(test_dir.join("Album1").join("temp.tmp"), b"tmp").unwrap();
+
+        // Unsupported extension
+        fs::write(test_dir.join("Album1").join("readme.txt"), b"text").unwrap();
+
+        test_dir
+    }
+
+    #[test]
+    fn test_pass_one_counts() {
+        let test_dir = setup_catalog_test_dir("pass_one_counts");
+        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        // 3 JSON files expected (metadata.json in Album2 skipped)
+        assert_eq!(
+            catalog.jsons.len(),
+            3,
+            "Expected 3 JSON entries, got {}",
+            catalog.jsons.len()
+        );
+
+        // 4 media files expected (Failed Videos/bad.mp4 skipped)
+        assert_eq!(
+            catalog.unmatched_files.len(),
+            4,
+            "Expected 4 unmatched media files, got {}",
+            catalog.unmatched_files.len()
+        );
+
+        // No duplicates in this setup (all unique stems in their directories)
+        assert!(
+            catalog.duplicates.is_empty(),
+            "Expected no duplicates, got {}",
+            catalog.duplicates.len()
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_pass_one_skips_album_metadata() {
+        let test_dir = setup_catalog_test_dir("skips_album_meta");
+        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        // metadata.json in Album2 (subdirectory) must not appear as a JSON entry
+        for key in catalog.jsons.keys() {
+            assert!(
+                !key.contains("metadata"),
+                "Album metadata.json should not be collected, but found key: {}",
+                key
+            );
+        }
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_pass_one_skips_failed_videos() {
+        let test_dir = setup_catalog_test_dir("skips_failed_videos");
+        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        // No file from "Failed Videos" should appear
+        for file in catalog.unmatched_files.values() {
+            assert!(
+                !file.path.to_string_lossy().contains("Failed Videos"),
+                "File from Failed Videos should not be collected: {:?}",
+                file.path
+            );
+        }
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_pass_one_detects_local_duplicates() {
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let test_dir = PathBuf::from(tmp).join(format!("gphotos_catalog_dup_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+
+        // Same stem in same directory — second should be a duplicate
+        fs::write(test_dir.join("photo.jpg"), b"first").unwrap();
+        fs::write(test_dir.join("photo.png"), b"second").unwrap(); // same stem "photo"
+
+        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        assert_eq!(catalog.duplicates.len(), 1, "Expected 1 local duplicate");
+        assert!(
+            catalog.duplicates[0].reason.contains("same basename"),
+            "Wrong reason: {}",
+            catalog.duplicates[0].reason
+        );
+        // The first file should be in unmatched_files, the second marked as duplicate
+        assert_eq!(catalog.unmatched_files.len(), 1);
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    // === solve_puzzle tests ===
+
+    /// Helper: build a minimal `MediaFile` for testing.
+    fn media_stub(stem: &str, ext: &str) -> MediaFile {
+        MediaFile {
+            path: PathBuf::from(format!("{}.{}", stem, ext)),
+            base_name: stem.to_string(),
+            extension: ext.to_string(),
+            file_size: 100,
+        }
+    }
+
+    #[test]
+    fn test_solve_puzzle_fast_track_match() {
+        let mut catalog = DirectoryCatalog::default();
+        catalog.jsons.insert(
+            "photo.jpg".to_string(),
+            GoogleMetaData::default(),
+        );
+        catalog
+            .unmatched_files
+            .insert("photo".to_string(), media_stub("photo", "jpg"));
+
+        catalog.solve_puzzle();
+
+        assert_eq!(catalog.matched_files.len(), 1);
+        assert_eq!(
+            catalog.matched_files[0].matcher_used, "matchFastTrack",
+        );
+        assert!(catalog.unmatched_jsons.is_empty());
+        assert!(catalog.unmatched_media.is_empty());
+    }
+
+    #[test]
+    fn test_solve_puzzle_normal_same_index() {
+        let mut catalog = DirectoryCatalog::default();
+        catalog.jsons.insert(
+            "DSC_0101.JPG(1)".to_string(),
+            GoogleMetaData::default(),
+        );
+        catalog
+            .unmatched_files
+            .insert("DSC_0101(1)".to_string(), media_stub("DSC_0101(1)", "JPG"));
+
+        catalog.solve_puzzle();
+
+        assert_eq!(catalog.matched_files.len(), 1);
+        assert_eq!(catalog.matched_files[0].matcher_used, "matchNormal");
+    }
+
+    #[test]
+    fn test_solve_puzzle_priority_fast_track_beats_normal() {
+        // A pair that would match under BOTH fast_track and normal —
+        // fast_track must win because it runs first.
+        let mut catalog = DirectoryCatalog::default();
+        catalog.jsons.insert(
+            "photo.jpg".to_string(),
+            GoogleMetaData::default(),
+        );
+        catalog
+            .unmatched_files
+            .insert("photo".to_string(), media_stub("photo", "jpg"));
+
+        catalog.solve_puzzle();
+
+        assert_eq!(catalog.matched_files.len(), 1);
+        assert_eq!(
+            catalog.matched_files[0].matcher_used, "matchFastTrack",
+        );
+    }
+
+    #[test]
+    fn test_solve_puzzle_no_match_unmatched_categorized() {
+        let mut catalog = DirectoryCatalog::default();
+        catalog.jsons.insert(
+            "orphan".to_string(),
+            GoogleMetaData::default(),
+        );
+        catalog
+            .unmatched_files
+            .insert("lonely".to_string(), media_stub("lonely", "jpg"));
+
+        catalog.solve_puzzle();
+
+        assert!(catalog.matched_files.is_empty());
+        assert_eq!(catalog.unmatched_jsons.len(), 1);
+        assert_eq!(catalog.unmatched_media.len(), 1);
+        assert!(catalog.unmatched_jsons[0].contains("orphan"));
+        assert!(catalog.unmatched_media[0].contains("lonely"));
+    }
+
+    #[test]
+    fn test_solve_puzzle_first_json_claims_media() {
+        // Two JSONs could both match the same media file.
+        // The first JSON processed must claim it; the second must go unmatched.
+        let mut catalog = DirectoryCatalog::default();
+        // Both JSONs would match "shared.jpg" via fast_track.
+        catalog.jsons.insert(
+            "shared.jpg".to_string(),
+            GoogleMetaData::default(),
+        );
+        // But a second JSON with key "shared.jpg" would overwrite the first in HashMap!
+        // Use different keys that both fast-track to the same media.
+        catalog.jsons.insert(
+            "other.jpg".to_string(),
+            GoogleMetaData::default(),
+        );
+        catalog
+            .unmatched_files
+            .insert("shared".to_string(), media_stub("shared", "jpg"));
+        catalog
+            .unmatched_files
+            .insert("other".to_string(), media_stub("other", "jpg"));
+
+        catalog.solve_puzzle();
+
+        assert_eq!(catalog.matched_files.len(), 2);
+
+        // The order of jsons HashMap iteration is non-deterministic,
+        // but both fast-track matches should succeed.
+        for m in &catalog.matched_files {
+            assert_eq!(m.matcher_used, "matchFastTrack");
+        }
+        assert!(catalog.unmatched_jsons.is_empty());
+        assert!(catalog.unmatched_media.is_empty());
+    }
+
+    #[test]
+    fn test_pass_one_same_filename_different_directories() {
+        // Files with the same stem in different directories must NOT collide.
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_catalog_crossdir_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(test_dir.join("dir_a")).unwrap();
+        fs::create_dir_all(test_dir.join("dir_b")).unwrap();
+
+        let json = r#"{"title":"test"}"#;
+        fs::write(test_dir.join("dir_a").join("photo.jpg.json"), json).unwrap();
+        fs::write(test_dir.join("dir_b").join("photo.jpg.json"), json).unwrap();
+        fs::write(test_dir.join("dir_a").join("photo.jpg"), b"a").unwrap();
+        fs::write(test_dir.join("dir_b").join("photo.jpg"), b"b").unwrap();
+
+        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one");
+
+        // Both JSONs should be present (keys: "dir_a/photo.jpg", "dir_b/photo.jpg").
+        assert_eq!(catalog.jsons.len(), 2,
+            "Expected 2 JSONs (one per directory), got {:?}", catalog.jsons.keys());
+        // Both media files should be present.
+        assert_eq!(catalog.unmatched_files.len(), 2,
+            "Expected 2 media files (one per directory)");
+        // No duplicates — they're in different directories with distinct keys.
+        assert!(catalog.duplicates.is_empty());
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_solve_puzzle_cross_directory_no_match() {
+        // JSON in dir_a must NOT match media in dir_b, even if filenames align.
+        let mut catalog = DirectoryCatalog::default();
+        // Same logical filename, different directories.
+        catalog.jsons.insert(
+            "dir_a/photo.jpg".to_string(),
+            GoogleMetaData::default(),
+        );
+        catalog.unmatched_files.insert(
+            "dir_b/photo".to_string(),
+            media_stub("photo", "jpg"),
+        );
+
+        catalog.solve_puzzle();
+
+        assert!(
+            catalog.matched_files.is_empty(),
+            "Cross-directory match should not happen"
+        );
+        assert_eq!(catalog.unmatched_jsons.len(), 1);
+        assert_eq!(catalog.unmatched_media.len(), 1);
+    }
+
+    #[test]
+    fn test_solve_puzzle_same_directory_matches() {
+        // JSON and media in the same directory SHOULD match.
+        let mut catalog = DirectoryCatalog::default();
+        catalog.jsons.insert(
+            "dir_a/photo.jpg".to_string(),
+            GoogleMetaData::default(),
+        );
+        catalog.unmatched_files.insert(
+            "dir_a/photo".to_string(),
+            media_stub("photo", "jpg"),
+        );
+
+        catalog.solve_puzzle();
+
+        assert_eq!(catalog.matched_files.len(), 1);
+        assert_eq!(
+            catalog.matched_files[0].matcher_used, "matchFastTrack",
+        );
+    }
+
+    #[test]
+    fn test_solve_puzzle_empty_catalog() {
+        let mut catalog = DirectoryCatalog::default();
+        catalog.solve_puzzle();
+        assert!(catalog.matched_files.is_empty());
+        assert!(catalog.unmatched_jsons.is_empty());
+        assert!(catalog.unmatched_media.is_empty());
+    }
+
+    #[test]
+    fn test_solve_puzzle_forgotten_duplicates_match() {
+        let mut catalog = DirectoryCatalog::default();
+        catalog.jsons.insert(
+            "original_1d4caa6f-16c6-4c3d-901b-9387de10e528_".to_string(),
+            GoogleMetaData::default(),
+        );
+        // This pair won't match via fast_track or normal (stem mismatch),
+        // but forgotten_duplicates should match it.
+        catalog.unmatched_files.insert(
+            "original_1d4caa6f-16c6-4c3d-901b-9387de10e528_P(1)".to_string(),
+            media_stub(
+                "original_1d4caa6f-16c6-4c3d-901b-9387de10e528_P(1)",
+                "jpg",
+            ),
+        );
+
+        catalog.solve_puzzle();
+
+        assert_eq!(catalog.matched_files.len(), 1);
+        assert_eq!(
+            catalog.matched_files[0].matcher_used,
+            "matchForgottenDuplicates",
+        );
+    }
+}

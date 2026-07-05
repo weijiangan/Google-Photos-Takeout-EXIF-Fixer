@@ -1,2 +1,341 @@
-/// exiftool wrapper for writing metadata to media files
-pub struct ExiftoolWriter {}
+use std::path::{Path, PathBuf};
+
+use crate::errors::{AppError, Result};
+use crate::gps;
+use crate::json::google_meta::GoogleMetaData;
+
+/// Check whether exiftool is available on the system PATH.
+///
+/// Returns the full path to the binary on success, or an error with a
+/// helpful installation message if exiftool cannot be found.
+pub fn check_exiftool_installed() -> Result<PathBuf> {
+    which::which("exiftool").map_err(|_| {
+        AppError::Execution(
+            "exiftool is required but not installed. Install from https://exiftool.org/"
+                .to_string(),
+        )
+    })
+}
+
+/// Build the exiftool command-line argument vector for a single matched asset.
+///
+/// Always includes `-overwrite_original`.  Timestamp and GPS args are added
+/// only when the corresponding fields are present in `metadata`.
+///
+/// GPS data is written in decimal format (exiftool accepts floats directly,
+/// no manual DMS conversion needed).  Altitude uses rational format.
+pub fn build_exiftool_args(metadata: &GoogleMetaData, file_path: &Path) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+
+    // Always overwrite the original file in-place.
+    args.push("-overwrite_original".to_string());
+
+    // ---- timestamp ----
+    if let Some(ts) = metadata
+        .photo_taken_time
+        .as_ref()
+        .and_then(|t| t.to_datetime())
+    {
+        let exif_date = ts.format("%Y:%m:%d %H:%M:%S").to_string();
+        args.push(format!("-DateTimeOriginal={exif_date}"));
+        args.push(format!("-DateTimeDigitized={exif_date}"));
+        args.push(format!("-DateTime={exif_date}"));
+    }
+
+    // ---- GPS (geo_data_exif preferred, fallback to geo_data) ----
+    let geo = metadata.geo_data_exif.as_ref().or(metadata.geo_data.as_ref());
+    if let Some(geo) = geo {
+        if geo.latitude != 0.0 || geo.longitude != 0.0 {
+            let lat_abs = geo.latitude.abs();
+            let lat_ref = if geo.latitude >= 0.0 { "N" } else { "S" };
+            let lon_abs = geo.longitude.abs();
+            let lon_ref = if geo.longitude >= 0.0 { "E" } else { "W" };
+
+            args.push(format!("-GPSLatitude={lat_abs}"));
+            args.push(format!("-GPSLatitudeRef={lat_ref}"));
+            args.push(format!("-GPSLongitude={lon_abs}"));
+            args.push(format!("-GPSLongitudeRef={lon_ref}"));
+        }
+
+        if geo.altitude != 0.0 {
+            args.push(format!("-GPSAltitude={}", gps::format_gps_altitude(geo.altitude)));
+        }
+    }
+
+    // The file path is always the last argument.
+    args.push(file_path.to_string_lossy().into_owned());
+    args
+}
+
+/// Outcome of an exiftool write operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExiftoolResult {
+    /// Metadata written successfully (exit code 0).
+    Success,
+    /// Metadata written with non‑fatal warnings (exit code 1).
+    Warning(String),
+}
+
+/// Spawn exiftool and write metadata to `file_path`.
+///
+/// `args` should be the vector produced by [`build_exiftool_args`] (it already
+/// includes `-overwrite_original` and the file path as the last element).
+///
+/// # Exit-code handling
+/// | Code | Meaning   | Return value                        |
+/// |------|-----------|-------------------------------------|
+/// | 0    | success   | `Ok(ExiftoolResult::Success)`       |
+/// | 1    | warnings  | `Ok(ExiftoolResult::Warning(...))`  |
+/// | 2+   | error     | `Err(AppError::Execution(...))`     |
+pub fn write_metadata(file_path: &Path, args: &[String]) -> Result<ExiftoolResult> {
+    use std::process::Command;
+
+    tracing::debug!("exiftool args: {:?}", args);
+
+    let output = Command::new("exiftool")
+        .args(args)
+        .output()
+        .map_err(|e| AppError::Execution(format!("Failed to spawn exiftool: {e}")))?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    match output.status.code() {
+        Some(0) => Ok(ExiftoolResult::Success),
+        Some(1) => Ok(ExiftoolResult::Warning(stderr)),
+        _ => Err(AppError::Execution(format!(
+            "exiftool failed on {}: {stderr}",
+            file_path.display()
+        ))),
+    }
+}
+
+/// Cached exiftool installation check.
+///
+/// Runs `which::which("exiftool")` once and caches the result for the
+/// lifetime of the process.
+static EXIFTOOL_PATH: std::sync::OnceLock<Result<PathBuf>> = std::sync::OnceLock::new();
+
+fn exiftool_path() -> &'static Result<PathBuf> {
+    EXIFTOOL_PATH.get_or_init(|| check_exiftool_installed())
+}
+
+/// Write metadata to a single media file.
+///
+/// This is the high-level entry point called from the processing pipeline:
+///
+/// 1. Checks exiftool is installed (cached — only runs `which` once).
+/// 2. Builds the argument list via [`build_exiftool_args`].
+/// 3. Spawns exiftool and handles the outcome.
+///
+/// # Error handling (per file)
+/// | Exit code | Log level | Return value                       | Pipeline continues? |
+/// |-----------|-----------|------------------------------------|---------------------|
+/// | 0         | DEBUG     | `Ok(ExiftoolResult::Success)`      | yes                 |
+/// | 1         | WARN      | `Ok(ExiftoolResult::Warning(...))` | yes                 |
+/// | 2+        | ERROR     | `Err(AppError)`                    | yes                 |
+pub fn write_to_file(
+    metadata: &GoogleMetaData,
+    file_path: &Path,
+) -> Result<ExiftoolResult> {
+    // Fail fast if exiftool isn't installed.
+    exiftool_path().as_ref().map_err(|e| {
+        AppError::Execution(e.to_string())
+    })?;
+
+    let args = build_exiftool_args(metadata, file_path);
+    let result = write_metadata(file_path, &args);
+
+    match &result {
+        Ok(ExiftoolResult::Success) => {
+            tracing::debug!("Wrote metadata to {}", file_path.display());
+        }
+        Ok(ExiftoolResult::Warning(stderr)) => {
+            tracing::warn!(
+                "Warnings writing to {}: {}",
+                file_path.display(),
+                stderr,
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                "Failed to write {}: {}",
+                file_path.display(),
+                e,
+            );
+        }
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::goog_geo::GoogGeoData;
+    use crate::json::goog_time::GoogTimeObject;
+
+    fn sample_meta(
+        timestamp: Option<&str>,
+        geo_exif: Option<GoogGeoData>,
+        geo: Option<GoogGeoData>,
+    ) -> GoogleMetaData {
+        GoogleMetaData {
+            title: "test".to_string(),
+            photo_taken_time: timestamp.map(|s| GoogTimeObject {
+                timestamp: s.to_string(),
+            }),
+            geo_data_exif: geo_exif,
+            geo_data: geo,
+        }
+    }
+
+    #[test]
+    fn test_args_timestamp_and_gps() {
+        let meta = sample_meta(
+            Some("1609459200"), // 2021-01-01 00:00:00 UTC
+            Some(GoogGeoData {
+                latitude: 37.7749,
+                longitude: -122.4194,
+                altitude: 16.0,
+            }),
+            None,
+        );
+        let args = build_exiftool_args(&meta, Path::new("photo.jpg"));
+
+        assert!(args.contains(&"-overwrite_original".to_string()));
+        assert!(args.contains(&"-DateTimeOriginal=2021:01:01 00:00:00".to_string()));
+        assert!(args.contains(&"-GPSLatitude=37.7749".to_string()));
+        assert!(args.contains(&"-GPSLatitudeRef=N".to_string()));
+        assert!(args.contains(&"-GPSLongitude=122.4194".to_string()));
+        assert!(args.contains(&"-GPSLongitudeRef=W".to_string()));
+        assert!(args.contains(&"-GPSAltitude=16/1m".to_string()));
+        assert_eq!(args.last().unwrap(), "photo.jpg");
+    }
+
+    #[test]
+    fn test_args_timestamp_only() {
+        let meta = sample_meta(Some("1609459200"), None, None);
+        let args = build_exiftool_args(&meta, Path::new("photo.jpg"));
+
+        assert!(args.contains(&"-DateTimeOriginal=2021:01:01 00:00:00".to_string()));
+        // No GPS args.
+        for a in &args {
+            assert!(!a.starts_with("-GPS"), "unexpected GPS arg: {a}");
+        }
+    }
+
+    #[test]
+    fn test_args_gps_only() {
+        let meta = sample_meta(
+            None,
+            Some(GoogGeoData {
+                latitude: 35.0,
+                longitude: 139.0,
+                altitude: 0.0,
+            }),
+            None,
+        );
+        let args = build_exiftool_args(&meta, Path::new("photo.jpg"));
+
+        assert!(args.contains(&"-GPSLatitude=35".to_string()));
+        assert!(args.contains(&"-GPSLongitude=139".to_string()));
+        assert!(args.contains(&"-GPSLatitudeRef=N".to_string()));
+        // No timestamp args.
+        for a in &args {
+            assert!(!a.starts_with("-DateTime"), "unexpected DateTime arg: {a}");
+        }
+        // Altitude is 0 → skipped.
+        for a in &args {
+            assert!(!a.starts_with("-GPSAltitude"), "unexpected GPSAltitude arg: {a}");
+        }
+    }
+
+    #[test]
+    fn test_args_no_metadata() {
+        let meta = sample_meta(None, None, None);
+        let args = build_exiftool_args(&meta, Path::new("photo.jpg"));
+
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "-overwrite_original");
+        assert_eq!(args[1], "photo.jpg");
+    }
+
+    #[test]
+    fn test_args_geo_data_fallback() {
+        // When geo_data_exif is None, fall back to geo_data.
+        let meta = sample_meta(
+            None,
+            None,
+            Some(GoogGeoData {
+                latitude: -33.8688,
+                longitude: 151.2093,
+                altitude: -5.0,
+            }),
+        );
+        let args = build_exiftool_args(&meta, Path::new("photo.jpg"));
+
+        assert!(args.contains(&"-GPSLatitude=33.8688".to_string()));
+        assert!(args.contains(&"-GPSLatitudeRef=S".to_string()));
+        assert!(args.contains(&"-GPSLongitude=151.2093".to_string()));
+        assert!(args.contains(&"-GPSLongitudeRef=E".to_string()));
+        assert!(args.contains(&"-GPSAltitude=-5/1m".to_string()));
+    }
+
+    #[test]
+    fn test_check_exiftool_installed() {
+        // This test passes when exiftool is installed (CI / dev machine).
+        // If exiftool is not present the function returns an Err — that is
+        // still correct behaviour; we just can't assert Ok in that case.
+        match check_exiftool_installed() {
+            Ok(path) => {
+                assert!(path.to_string_lossy().contains("exiftool"));
+            }
+            Err(e) => {
+                // Acceptable: exiftool not installed on this machine.
+                assert!(e.to_string().contains("exiftool"));
+                assert!(e.to_string().contains("https://exiftool.org/"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_check_exiftool_not_found_message() {
+        // Simulate: verify the error message format by searching for a
+        // binary that definitely doesn't exist.
+        let result = which::which("__nonexistent_binary_xyzzy__");
+        assert!(result.is_err());
+        // Our wrapper would produce the same error variant.
+    }
+
+    // === write_metadata tests ===
+
+    #[test]
+    fn test_write_metadata_exiftool_not_installed() {
+        // When exiftool is missing, Command::new("exiftool").output()
+        // returns an Err (or the OS can't find the binary).
+        // In either case write_metadata should return an error.
+        let args = vec![
+            "-overwrite_original".to_string(),
+            "nonexistent.jpg".to_string(),
+        ];
+        let result = write_metadata(Path::new("nonexistent.jpg"), &args);
+        // exiftool isn't installed → must be an error.
+        assert!(result.is_err(), "expected Err, got {result:?}");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("exiftool") || msg.contains("Failed to spawn"),
+            "unexpected message: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_exiftool_result_enum() {
+        // Verify the enum variants are correctly distinguishable.
+        let ok = ExiftoolResult::Success;
+        let warn = ExiftoolResult::Warning("minor issue".to_string());
+        assert_eq!(ok, ExiftoolResult::Success);
+        assert_ne!(ok, warn);
+        assert!(matches!(ok, ExiftoolResult::Success));
+        assert!(matches!(warn, ExiftoolResult::Warning(_)));
+    }
+}

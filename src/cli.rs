@@ -17,6 +17,10 @@ pub struct Config {
     /// Log level (debug, info, warn, error)
     #[arg(long, default_value = "info")]
     pub log: String,
+
+    /// Export matched pairs to a CSV file
+    #[arg(long)]
+    pub export_csv: Option<PathBuf>,
 }
 
 impl Config {
@@ -46,6 +50,7 @@ mod tests {
             input: PathBuf::from("/nonexistent/path"),
             dry_run: true,
             log: "info".to_string(),
+            export_csv: None,
         };
         assert!(config.validate().is_err());
     }
@@ -56,6 +61,7 @@ mod tests {
             input: std::env::current_dir().unwrap(),
             dry_run: true,
             log: "info".to_string(),
+            export_csv: None,
         };
         assert!(config.validate().is_ok());
     }
@@ -66,6 +72,7 @@ mod tests {
             input: std::env::current_dir().unwrap(),
             dry_run: true,
             log: "invalid".to_string(),
+            export_csv: None,
         };
         assert!(config.validate().is_err());
     }

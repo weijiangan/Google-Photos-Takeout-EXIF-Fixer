@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::goog_geo::GoogGeoData;
 use super::goog_time::GoogTimeObject;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleMetaData {
     pub title: String,

@@ -1,6 +1,12 @@
-use std::path::PathBuf;
+pub mod catalog;
+pub mod duplicate;
+pub mod livephoto;
+
+use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
+
+use crate::metadata::exiftool::{self, ExiftoolResult, write_to_file};
 
 /// Kind of file discovered during directory walking
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +194,179 @@ impl Takeout {
             }
         }
         groups
+    }
+}
+
+/// Summary statistics for a takeout processing run.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessingStats {
+    pub total_json: usize,
+    pub total_media: usize,
+    pub matched: usize,
+    pub duplicates: usize,
+    pub unmatched_jsons: usize,
+    pub unmatched_media: usize,
+}
+
+/// Record of a failed or warned metadata write.
+#[derive(Debug, Clone)]
+pub struct WriteError {
+    pub file: String,
+    pub error: String,
+}
+
+/// The result of processing a takeout directory end-to-end.
+#[derive(Debug, Default)]
+pub struct ProcessingResult {
+    pub matched: Vec<catalog::MatchedAsset>,
+    pub duplicates: Vec<catalog::DuplicateInfo>,
+    pub unmatched_jsons: Vec<String>,
+    pub unmatched_media: Vec<String>,
+    pub stats: ProcessingStats,
+    /// Count of files where metadata was written successfully.
+    pub writes_succeeded: usize,
+    /// Count of files where warnings were reported.
+    pub writes_warned: usize,
+    /// Details of writes that produced warnings or errors.
+    pub writes_failed: Vec<WriteError>,
+}
+
+/// record a write outcome in the tracking counters.
+fn record_write_result(
+    path: &Path,
+    result: crate::errors::Result<ExiftoolResult>,
+    succeeded: &mut usize,
+    warned: &mut usize,
+    failed: &mut Vec<WriteError>,
+) {
+    match result {
+        Ok(ExiftoolResult::Success) => {
+            *succeeded += 1;
+        }
+        Ok(ExiftoolResult::Warning(msg)) => {
+            *warned += 1;
+            failed.push(WriteError {
+                file: path.to_string_lossy().into_owned(),
+                error: msg,
+            });
+        }
+        Err(e) => {
+            failed.push(WriteError {
+                file: path.to_string_lossy().into_owned(),
+                error: e.to_string(),
+            });
+        }
+    }
+}
+
+impl Takeout {
+    /// Run the complete takeout processing pipeline.
+    ///
+    /// 1. `pass_one()` – walk directories, collect JSONs and media
+    /// 2. `solve_puzzle()` – removes duplicates, applies matchers, pairs live photos
+    /// 3. When `dry_run` is `false`, write metadata to every matched file via exiftool.
+    /// 4. Return a `ProcessingResult` with all data and summary statistics.
+    pub fn process(
+        &self,
+        input_dir: &Path,
+        dry_run: bool,
+    ) -> crate::errors::Result<ProcessingResult> {
+        let mut catalog = catalog::DirectoryCatalog::pass_one(input_dir)?;
+
+        // Populate stats before solve_puzzle consumes the maps.
+        let mut stats = ProcessingStats {
+            total_json: catalog.jsons.len(),
+            total_media: catalog.unmatched_files.len(),
+            ..Default::default()
+        };
+
+        catalog.solve_puzzle();
+
+        stats.matched = catalog.matched_files.len();
+        stats.duplicates = catalog.duplicates.len();
+        stats.unmatched_jsons = catalog.unmatched_jsons.len();
+        stats.unmatched_media = catalog.unmatched_media.len();
+
+        let mut writes_succeeded = 0usize;
+        let mut writes_warned = 0usize;
+        let mut writes_failed: Vec<WriteError> = Vec::new();
+        let total = catalog.matched_files.len();
+
+        // ---- metadata writing ----
+        // Track MOV files already written as live-photo partners so we
+        // don't write them twice (they also appear as separate
+        // MatchedAsset entries with matcher_used = "livephoto").
+        let mut written_partners: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
+        let mut write_idx = 0usize;
+
+        for asset in catalog.matched_files.iter() {
+            // Skip MOV entries that were already written as a partner.
+            if written_partners.contains(&asset.file.path) {
+                continue;
+            }
+
+            if dry_run {
+                let args =
+                    exiftool::build_exiftool_args(&asset.metadata, &asset.file.path);
+                write_idx += 1;
+                tracing::info!(
+                    "[DRY RUN] Would write metadata to {}  ({}/{})",
+                    asset.file.path.display(),
+                    write_idx,
+                    total,
+                );
+                if let Some(ref partner) = asset.livephoto_partner {
+                    tracing::info!(
+                        "[DRY RUN]   + live-photo partner {}",
+                        partner.path.display(),
+                    );
+                }
+                tracing::debug!("[DRY RUN] exiftool args: {:?}", args);
+                continue;
+            }
+
+            write_idx += 1;
+            tracing::info!("Writing metadata: {}/{}", write_idx, total);
+
+            // Write the main file.
+            let result = write_to_file(&asset.metadata, &asset.file.path);
+            record_write_result(
+                &asset.file.path,
+                result,
+                &mut writes_succeeded,
+                &mut writes_warned,
+                &mut writes_failed,
+            );
+
+            // Write the live-photo partner MOV if present.
+            if let Some(ref partner) = asset.livephoto_partner {
+                tracing::info!(
+                    "  + live-photo partner: {}",
+                    partner.path.display(),
+                );
+                let result = write_to_file(&asset.metadata, &partner.path);
+                record_write_result(
+                    &partner.path,
+                    result,
+                    &mut writes_succeeded,
+                    &mut writes_warned,
+                    &mut writes_failed,
+                );
+                written_partners.insert(partner.path.clone());
+            }
+        }
+
+        Ok(ProcessingResult {
+            matched: catalog.matched_files,
+            duplicates: catalog.duplicates,
+            unmatched_jsons: catalog.unmatched_jsons,
+            unmatched_media: catalog.unmatched_media,
+            stats,
+            writes_succeeded,
+            writes_warned,
+            writes_failed,
+        })
     }
 }
 
@@ -435,5 +614,130 @@ mod tests {
 
         // Cleanup
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    // === end-to-end pipeline test ===
+
+    #[test]
+    fn test_process_end_to_end() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static PROC_COUNTER: AtomicU32 = AtomicU32::new(0);
+        let id = PROC_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir = PathBuf::from(tmp).join(format!("gphotos_process_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+
+        // Create a directory with matching JSON-media pairs.
+        fs::create_dir_all(test_dir.join("Album1")).unwrap();
+
+        let json = r#"{"title":"test"}"#;
+
+        // Fast-track pair
+        fs::write(
+            test_dir.join("Album1").join("PXL_20211013_220651983.jpg.json"),
+            json,
+        )
+        .unwrap();
+        fs::write(
+            test_dir.join("Album1").join("PXL_20211013_220651983.jpg"),
+            b"fake jpg",
+        )
+        .unwrap();
+
+        // Normal pair (same index)
+        fs::write(
+            test_dir.join("Album1").join("DSC_0101.JPG(1).json"),
+            json,
+        )
+        .unwrap();
+        fs::write(
+            test_dir.join("Album1").join("DSC_0101(1).JPG"),
+            b"fake jpg",
+        )
+        .unwrap();
+
+        // Orphan JSON (no matching media)
+        fs::write(
+            test_dir.join("Album1").join("orphan.json"),
+            json,
+        )
+        .unwrap();
+
+        // Lonely media (no matching JSON)
+        fs::write(
+            test_dir.join("Album1").join("lonely.png"),
+            b"fake png",
+        )
+        .unwrap();
+
+        let takeout = Takeout::new(test_dir.clone());
+        let result = takeout.process(&test_dir, true) // dry_run — exiftool may not be installed
+            .expect("process should succeed");
+
+        // Stats
+        assert_eq!(result.stats.total_json, 3);
+        assert_eq!(result.stats.total_media, 3);
+        assert_eq!(result.stats.matched, 2);
+        assert_eq!(result.stats.unmatched_jsons, 1);
+        assert_eq!(result.stats.unmatched_media, 1);
+
+        // Matched
+        let matchers: Vec<&str> = result
+            .matched
+            .iter()
+            .map(|m| m.matcher_used.as_str())
+            .collect();
+        assert!(matchers.contains(&"matchFastTrack"));
+        assert!(matchers.contains(&"matchNormal"));
+
+        // Unmatched
+        assert!(result.unmatched_jsons[0].contains("orphan"));
+        assert!(result.unmatched_media[0].contains("lonely"));
+
+        // Cleanup
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    // === idempotency test ===
+
+    #[test]
+    fn test_pipeline_is_deterministic() {
+        // Run the matching pipeline twice on the same input and verify
+        // identical results — the pipeline must be idempotent.
+        let id = std::sync::atomic::AtomicU32::new(0)
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_idem_{id}"));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let json = r#"{"title":"test"}"#;
+        std::fs::write(test_dir.join("PXL_20211013_220651983.jpg.json"), json).unwrap();
+        std::fs::write(test_dir.join("PXL_20211013_220651983.jpg"), b"jpg").unwrap();
+        std::fs::write(test_dir.join("DSC_0101.JPG(1).json"), json).unwrap();
+        std::fs::write(test_dir.join("DSC_0101(1).JPG"), b"jpg").unwrap();
+
+        let first = Takeout::new(test_dir.clone())
+            .process(&test_dir, true)
+            .expect("first run");
+        let second = Takeout::new(test_dir.clone())
+            .process(&test_dir, true)
+            .expect("second run");
+
+        // Matched count must be identical.
+        assert_eq!(first.stats.matched, second.stats.matched);
+        assert_eq!(first.stats.duplicates, second.stats.duplicates);
+        assert_eq!(first.stats.unmatched_jsons, second.stats.unmatched_jsons);
+        assert_eq!(first.stats.unmatched_media, second.stats.unmatched_media);
+
+        // Matchers used must be the same.
+        for (a, b) in first.matched.iter().zip(second.matched.iter()) {
+            assert_eq!(a.matcher_used, b.matcher_used);
+            assert_eq!(a.file.path, b.file.path);
+        }
+
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

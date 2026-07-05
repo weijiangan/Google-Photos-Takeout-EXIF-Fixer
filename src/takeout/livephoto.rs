@@ -1,0 +1,176 @@
+use crate::media::types::MediaFile;
+use crate::takeout::catalog::MatchedAsset;
+
+/// Scan matched HEIC/HEIF assets for a corresponding MOV file among the remaining
+/// unmatched media, and pair them as Live Photos.
+///
+/// - The MOV must share the same base filename and reside in the same directory as
+///   the HEIC/HEIF.
+/// - The MOV inherits the HEIC's metadata as a new `MatchedAsset` (matcher:
+///   `"livephoto"`).
+/// - The HEIC's `livephoto_partner` field is set to point to the MOV.
+/// - Paired MOVs are removed from `remaining_media`.
+pub fn find_livephoto_pairs(
+    matched: &mut Vec<MatchedAsset>,
+    remaining_media: &mut Vec<(String, MediaFile)>,
+) {
+    // We iterate by index because we push new entries into `matched` inside the loop.
+    for i in 0..matched.len() {
+        let mf = &matched[i].file;
+        let ext_lower = mf.extension.to_lowercase();
+        if ext_lower != "heic" && ext_lower != "heif" {
+            continue;
+        }
+
+        // Look for a MOV in the same directory with the same base name.
+        let dir = mf.path.parent();
+        let base = &mf.base_name;
+
+        if let Some(idx) = remaining_media.iter().position(|(_, mov)| {
+            mov.extension.to_lowercase() == "mov"
+                && mov.base_name == *base
+                && mov.path.parent() == dir
+        }) {
+            let (_, mov_file) = remaining_media.remove(idx);
+
+            // MOV inherits the HEIC's metadata as its own matched asset.
+            matched.push(MatchedAsset {
+                file: mov_file.clone(),
+                metadata: matched[i].metadata.clone(),
+                matcher_used: "livephoto".to_string(),
+                livephoto_partner: None,
+            });
+
+            // Point the HEIC entry at its live-photo partner.
+            matched[i].livephoto_partner = Some(mov_file);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::google_meta::GoogleMetaData;
+    use std::path::PathBuf;
+
+    fn media(path: &str) -> MediaFile {
+        let p = PathBuf::from(path);
+        MediaFile {
+            path: p.clone(),
+            base_name: p
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+            extension: p
+                .extension()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+            file_size: 100,
+        }
+    }
+
+    #[test]
+    fn test_heic_mov_pairing() {
+        let mut matched = vec![MatchedAsset {
+            file: media("Album1/photo.HEIC"),
+            metadata: GoogleMetaData::default(),
+            matcher_used: "matchFastTrack".to_string(),
+            livephoto_partner: None,
+        }];
+
+        let mut remaining = vec![
+            ("Album1/photo".to_string(), media("Album1/photo.MOV")),
+            ("Album1/other".to_string(), media("Album1/other.jpg")),
+        ];
+
+        find_livephoto_pairs(&mut matched, &mut remaining);
+
+        // HEIC should now have a livephoto_partner.
+        assert!(matched[0].livephoto_partner.is_some());
+        assert_eq!(
+            matched[0]
+                .livephoto_partner
+                .as_ref()
+                .unwrap()
+                .extension
+                .to_lowercase(),
+            "mov"
+        );
+
+        // MOV should have been added as a matched asset.
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[1].matcher_used, "livephoto");
+        assert_eq!(matched[1].file.extension.to_lowercase(), "mov");
+
+        // MOV should be removed from remaining.
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].1.extension.to_lowercase() != "mov");
+    }
+
+    #[test]
+    fn test_no_mov_present() {
+        let mut matched = vec![MatchedAsset {
+            file: media("Album1/photo.HEIC"),
+            metadata: GoogleMetaData::default(),
+            matcher_used: "matchFastTrack".to_string(),
+            livephoto_partner: None,
+        }];
+
+        let mut remaining = vec![(
+            "Album1/other".to_string(),
+            media("Album1/other.jpg"),
+        )];
+
+        find_livephoto_pairs(&mut matched, &mut remaining);
+
+        // No MOV → livephoto_partner stays None.
+        assert!(matched[0].livephoto_partner.is_none());
+        assert_eq!(matched.len(), 1);
+    }
+
+    #[test]
+    fn test_mov_different_directory_not_paired() {
+        // MOV in a different directory must not be paired.
+        let mut matched = vec![MatchedAsset {
+            file: media("Album1/photo.HEIC"),
+            metadata: GoogleMetaData::default(),
+            matcher_used: "matchFastTrack".to_string(),
+            livephoto_partner: None,
+        }];
+
+        let mut remaining = vec![(
+            "Album2/photo".to_string(),
+            media("Album2/photo.MOV"),
+        )];
+
+        find_livephoto_pairs(&mut matched, &mut remaining);
+
+        assert!(matched[0].livephoto_partner.is_none());
+        assert_eq!(remaining.len(), 1); // MOV not consumed
+    }
+
+    #[test]
+    fn test_heif_mov_pairing() {
+        // HEIF should also work (not just HEIC).
+        let mut matched = vec![MatchedAsset {
+            file: media("Album1/photo.HEIF"),
+            metadata: GoogleMetaData::default(),
+            matcher_used: "matchFastTrack".to_string(),
+            livephoto_partner: None,
+        }];
+
+        let mut remaining = vec![(
+            "Album1/photo".to_string(),
+            media("Album1/photo.MOV"),
+        )];
+
+        find_livephoto_pairs(&mut matched, &mut remaining);
+
+        assert!(matched[0].livephoto_partner.is_some());
+        assert_eq!(matched.len(), 2);
+    }
+}
