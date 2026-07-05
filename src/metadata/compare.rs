@@ -157,6 +157,12 @@ pub fn build_exiftool_args_from_comparison(cmp: &AssetComparison) -> Vec<String>
                     args.push(format!("-DateTimeOriginal={w}"));
                     args.push(format!("-DateTimeDigitized={w}"));
                     args.push(format!("-DateTime={w}"));
+                    // Also stamp the filesystem modification time.
+                    args.push(format!("-FileModifyDate={w}"));
+                    // FileCreateDate is macOS/Windows only — skip on
+                    // Linux to avoid a warning for every file.
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    args.push(format!("-FileCreateDate={w}"));
                 }
             }
             "GPSLatitude" => {

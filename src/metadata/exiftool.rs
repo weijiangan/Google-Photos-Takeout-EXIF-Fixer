@@ -218,25 +218,27 @@ pub fn write_metadata_batch(
         .wait_with_output()
         .map_err(|e| AppError::Execution(format!("Failed to wait on exiftool: {e}")))?;
 
-    let mut succeeded = 0usize;
+    let succeeded;
     let mut failed: Vec<(String, String)> = Vec::new();
 
-    for (path, _args) in operations {
-        match output.status.code() {
-            Some(0) => {
-                succeeded += 1;
+    match output.status.code() {
+        Some(0) => {
+            succeeded = operations.len();
+        }
+        Some(1) => {
+            succeeded = operations.len();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if !stderr.is_empty() {
+                tracing::warn!("exiftool warnings:\n{stderr}");
             }
-            Some(1) => {
-                succeeded += 1;
+        }
+        _ => {
+            succeeded = 0;
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            for (path, _args) in operations {
                 failed.push((
                     path.to_string_lossy().into_owned(),
-                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                ));
-            }
-            _ => {
-                failed.push((
-                    path.to_string_lossy().into_owned(),
-                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                    stderr.clone(),
                 ));
             }
         }
