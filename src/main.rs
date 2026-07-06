@@ -3,11 +3,11 @@ use std::time::Instant;
 
 use clap::Parser;
 use gphotos_takeout_tool::cli::Config;
+use gphotos_takeout_tool::live_photo::{LivePhotoExport, LivePhotoPair};
 use gphotos_takeout_tool::metadata::compare::{self, AssetComparison, ComparisonStatus};
 use gphotos_takeout_tool::metadata::exiftool;
 use gphotos_takeout_tool::takeout::catalog::MatchedAsset;
 use gphotos_takeout_tool::takeout::Takeout;
-use serde::Serialize;
 use tracing::info;
 
 /// Maximum number of matched / comparison items to print before collapsing.
@@ -436,17 +436,6 @@ fn print_summary(
 // ---------------------------------------------------------------------------
 // Live Photo JSON export
 // ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-struct LivePhotoPair {
-    still: String,
-    video: String,
-}
-
-#[derive(Serialize)]
-struct LivePhotoExport {
-    live_photos: Vec<LivePhotoPair>,
-}
 
 fn export_live_photo_json(
     matched: &[MatchedAsset],
