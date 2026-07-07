@@ -2,19 +2,19 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::media::types::MediaFile;
-use crate::takeout::catalog::{DirectoryCatalog, DuplicateInfo};
+use crate::takeout::catalog::DuplicateInfo;
 
-/// Detect cross-directory duplicates among unmatched media files.
+/// Detect cross-directory duplicates among a set of unmatched media files.
 ///
-/// Two files are duplicates when they share the same base filename (stem) **and** the
-/// same file size but live in different directories.  The first occurrence (sorted by
-/// path) is treated as the original; all later matches are duplicates.
-pub fn detect_duplicates(catalog: &DirectoryCatalog) -> Vec<DuplicateInfo> {
+/// Two files are duplicates when they share the same base filename (stem with extension)
+/// **and** the same file size but live in different directories.  The first occurrence
+/// (sorted by path) is treated as the original; all later matches are duplicates.
+pub fn detect_duplicates(entries: &HashMap<String, MediaFile>) -> Vec<DuplicateInfo> {
     let mut duplicates = Vec::new();
 
     // Group media files by their unqualified stem (just the filename, no directory).
     let mut by_stem: HashMap<&str, Vec<&MediaFile>> = HashMap::new();
-    for (key, mf) in &catalog.unmatched_files {
+    for (key, mf) in entries {
         let stem = Path::new(key)
             .file_name()
             .and_then(|n| n.to_str())
@@ -77,22 +77,18 @@ mod tests {
         }
     }
 
-    fn catalog_with(entries: Vec<(String, MediaFile)>) -> DirectoryCatalog {
-        let mut c = DirectoryCatalog::default();
-        for (key, mf) in entries {
-            c.unmatched_files.insert(key, mf);
-        }
-        c
+    fn entries_from(vec: Vec<(String, MediaFile)>) -> HashMap<String, MediaFile> {
+        vec.into_iter().collect()
     }
 
     #[test]
     fn test_same_name_and_size_in_different_dirs() {
-        let catalog = catalog_with(vec![
+        let entries = entries_from(vec![
             ("Album1/photo".to_string(), media("Album1/photo.jpg", 1000)),
             ("Album2/photo".to_string(), media("Album2/photo.jpg", 1000)),
         ]);
 
-        let dups = detect_duplicates(&catalog);
+        let dups = detect_duplicates(&entries);
         assert_eq!(dups.len(), 1);
         assert!(dups[0].reason.contains("same basename"));
         assert!(dups[0].reason.contains("size"));
@@ -100,12 +96,12 @@ mod tests {
 
     #[test]
     fn test_same_name_different_size_not_duplicate() {
-        let catalog = catalog_with(vec![
+        let entries = entries_from(vec![
             ("Album1/photo".to_string(), media("Album1/photo.jpg", 1000)),
             ("Album2/photo".to_string(), media("Album2/photo.jpg", 2000)),
         ]);
 
-        let dups = detect_duplicates(&catalog);
+        let dups = detect_duplicates(&entries);
         assert!(dups.is_empty());
     }
 
@@ -113,24 +109,24 @@ mod tests {
     fn test_same_name_same_directory_not_duplicate() {
         // Same directory — these are already handled as local duplicates in pass_one.
         // The cross-directory detector should find nothing.
-        let catalog = catalog_with(vec![
+        let entries = entries_from(vec![
             ("photo".to_string(), media("photo.jpg", 1000)),
             ("photo_copy".to_string(), media("photo_copy.jpg", 1000)),
         ]);
 
-        let dups = detect_duplicates(&catalog);
+        let dups = detect_duplicates(&entries);
         assert!(dups.is_empty());
     }
 
     #[test]
     fn test_first_occurrence_kept() {
-        let catalog = catalog_with(vec![
+        let entries = entries_from(vec![
             ("Album1/photo".to_string(), media("Album1/photo.jpg", 1000)),
             ("Album2/photo".to_string(), media("Album2/photo.jpg", 1000)),
             ("Album3/photo".to_string(), media("Album3/photo.jpg", 1000)),
         ]);
 
-        let dups = detect_duplicates(&catalog);
+        let dups = detect_duplicates(&entries);
         assert_eq!(dups.len(), 2, "two duplicates should be detected");
 
         // First by path sort (Album1 < Album2 < Album3) should be the original.

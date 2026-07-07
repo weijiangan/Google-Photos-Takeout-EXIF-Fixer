@@ -270,21 +270,11 @@ impl DirectoryCatalog {
     /// in the same directory (because Google Takeout always places sidecars alongside
     /// their media).
     ///
-    /// When a match is found the JSON and media are removed from their respective pools;
-    /// remaining entries after all matchers have run are moved to `unmatched_jsons` and
-    /// `unmatched_media`.
+    /// When a match is found the JSON and media are removed from their respective pools.
+    /// Cross-directory duplicate detection runs AFTER matching so that JSONs are paired
+    /// with their local media before duplicates are removed.  Remaining entries after all
+    /// matchers and dedup have run are moved to `unmatched_jsons` and `unmatched_media`.
     pub fn solve_puzzle(&mut self) {
-        // ---- cross-directory duplicate detection ----
-        let cross_dups = super::duplicate::detect_duplicates(self);
-        // Remove duplicate files from the unmatched pool (keep the original).
-        let dup_paths: std::collections::HashSet<std::path::PathBuf> = cross_dups
-            .iter()
-            .map(|d| std::path::PathBuf::from(&d.duplicate))
-            .collect();
-        self.unmatched_files
-            .retain(|_, mf| !dup_paths.contains(&mf.path));
-        self.duplicates.extend(cross_dups);
-
         // Drain the catalog maps so we can work with owned values.
         let json_entries: Vec<(String, GoogleMetaData)> = self.jsons.drain().collect();
         let json_paths: HashMap<String, PathBuf> = self.json_paths.drain().collect();
@@ -381,7 +371,101 @@ impl DirectoryCatalog {
             &mut all_remaining_media,
         );
 
+        // ---- edited-variant matching ----
+        // Google Photos `-edited` variants don't have their own JSON sidecars
+        // and share metadata with the original.  After all other matching is
+        // done, pair any remaining `-edited` media with the metadata from the
+        // already-matched original.
+        if !all_remaining_media.is_empty() {
+            let mut edited_indices: Vec<usize> = Vec::new();
+            let mut new_matches: Vec<MatchedAsset> = Vec::new();
+            for (idx, (_, rmf)) in all_remaining_media.iter().enumerate() {
+                if let Some(edited_pos) = rmf.base_name.rfind("-edited") {
+                    let original_base = &rmf.base_name[..edited_pos];
+                    if let Some(matched) = self
+                        .matched_files
+                        .iter()
+                        .find(|m| m.file.base_name == original_base)
+                    {
+                        edited_indices.push(idx);
+                        new_matches.push(MatchedAsset {
+                            file: rmf.clone(),
+                            metadata: matched.metadata.clone(),
+                            matcher_used: "matchEditedName".to_string(),
+                            livephoto_partner: None,
+                        });
+                    }
+                }
+            }
+            // Remove in reverse order to preserve earlier indices.
+            for idx in edited_indices.into_iter().rev() {
+                all_remaining_media.remove(idx);
+            }
+            self.matched_files.extend(new_matches);
+        }
+
+        // ---- cross-directory duplicate detection on matched files ----
+        // Now that every directory's JSONs have been paired with their local
+        // media, check for identical files (same name + size) across different
+        // directories among the matched pairs.  The "original" (first by path
+        // sort) stays in matched_files and gets metadata written; the
+        // "duplicate" copy is moved to the duplicates list and skipped.
+        if self.matched_files.len() >= 2 {
+            let matched_map: std::collections::HashMap<String, MediaFile> = self
+                .matched_files
+                .iter()
+                .map(|m| {
+                    (
+                        m.file.path.to_string_lossy().to_string(),
+                        m.file.clone(),
+                    )
+                })
+                .collect();
+            let cross_dups = super::duplicate::detect_duplicates(&matched_map);
+            if !cross_dups.is_empty() {
+                let dup_paths: std::collections::HashSet<std::path::PathBuf> = cross_dups
+                    .iter()
+                    .map(|d| std::path::PathBuf::from(&d.duplicate))
+                    .collect();
+                // Remove duplicate entries from matched_files — they should not
+                // have metadata written since they're byte-identical to the
+                // original copy.
+                self.matched_files
+                    .retain(|m| !dup_paths.contains(&m.file.path));
+                // Also remove any live-photo partners that belong to removed entries.
+                let kept_paths: std::collections::HashSet<std::path::PathBuf> = self
+                    .matched_files
+                    .iter()
+                    .map(|m| m.file.path.clone())
+                    .collect();
+                for m in &mut self.matched_files {
+                    if let Some(ref partner) = m.livephoto_partner {
+                        if !kept_paths.contains(&partner.path) {
+                            m.livephoto_partner = None;
+                        }
+                    }
+                }
+                self.duplicates.extend(cross_dups);
+            }
+        }
+
         // Any media still unmatched after live-photo pairing.
+        // Also check for duplicates among these leftovers — a file with no JSON
+        // in its own directory may be byte-identical to a matched copy elsewhere.
+        if !all_remaining_media.is_empty() {
+            let remaining_map: std::collections::HashMap<String, MediaFile> =
+                all_remaining_media.iter().cloned().collect();
+            let cross_dups = super::duplicate::detect_duplicates(&remaining_map);
+            if !cross_dups.is_empty() {
+                let dup_paths: std::collections::HashSet<std::path::PathBuf> = cross_dups
+                    .iter()
+                    .map(|d| std::path::PathBuf::from(&d.duplicate))
+                    .collect();
+                all_remaining_media.retain(|(_, mf)| !dup_paths.contains(&mf.path));
+                self.duplicates.extend(cross_dups);
+            }
+        }
+
         // Use the MediaFile's absolute path, matching what print_matched_asset
         // displays, so matched and unmatched output are consistent.
         for (_, f) in all_remaining_media {
