@@ -926,6 +926,243 @@ mod tests {
     }
 
     #[test]
+    fn test_pass_one_supplemental_metadat_matching() {
+        // Reproduce the real-world scenario: media files alongside
+        // supplemental-metadat.json sidecars in the same directory.
+        // These MUST match via matchNormal after the supplemental prefix is stripped.
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_catalog_supp_metadat_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(test_dir.join("Untitled(11)")).unwrap();
+
+        let minimal_json = r#"{"title":"test photo"}"#;
+
+        // Same pattern as real Untitled(11):
+        // IMG_20181006_111639_HDR.jpg + .supplemental-metad.json
+        fs::write(
+            test_dir
+                .join("Untitled(11)")
+                .join("IMG_20181006_111639_HDR.jpg.supplemental-metad.json"),
+            minimal_json,
+        )
+        .unwrap();
+        fs::write(
+            test_dir
+                .join("Untitled(11)")
+                .join("IMG_20181006_111639_HDR.jpg"),
+            b"fake jpg",
+        )
+        .unwrap();
+
+        // Album metadata (should be skipped)
+        fs::write(
+            test_dir.join("Untitled(11)").join("metadata.json"),
+            r#"{}"#,
+        )
+        .unwrap();
+
+        let mut catalog =
+            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        // Both JSON and media should be collected.
+        // JSON key = "Untitled(11)/IMG_20181006_111639_HDR.jpg.supplemental-metad"
+        // Media key = "Untitled(11)/IMG_20181006_111639_HDR.jpg"
+        assert_eq!(
+            catalog.jsons.len(),
+            1,
+            "Expected 1 JSON, got {}: {:?}",
+            catalog.jsons.len(),
+            catalog.jsons.keys()
+        );
+        assert_eq!(
+            catalog.unmatched_files.len(),
+            1,
+            "Expected 1 media file, got {}",
+            catalog.unmatched_files.len()
+        );
+
+        catalog.solve_puzzle();
+
+        assert_eq!(
+            catalog.matched_files.len(),
+            1,
+            "Expected 1 match, got {}. Unmatched JSONs: {:?}, Unmatched media: {:?}",
+            catalog.matched_files.len(),
+            catalog.unmatched_jsons,
+            catalog.unmatched_media,
+        );
+        assert_eq!(
+            catalog.matched_files[0].matcher_used, "matchNormal",
+            "Expected matchNormal, got {}",
+            catalog.matched_files[0].matcher_used,
+        );
+        assert!(
+            catalog.unmatched_jsons.is_empty(),
+            "Expected no unmatched JSONs, got: {:?}",
+            catalog.unmatched_jsons,
+        );
+        assert!(
+            catalog.unmatched_media.is_empty(),
+            "Expected no unmatched media, got: {:?}",
+            catalog.unmatched_media,
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_pass_one_multi_directory_supplemental_all_match() {
+        // Simulate the exact takeout scenario: multiple Untitled directories,
+        // each with metadata.json + multiple supplemental-metadata JSONs + media files.
+        // ALL pairs in ALL directories should match.
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_catalog_multi_supp_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+
+        let minimal_json = r#"{"title":"test photo"}"#;
+
+        // Directory 1: Untitled(11) — 4 files + metadata.json
+        {
+            let dir = test_dir.join("Untitled(11)");
+            fs::create_dir_all(&dir).unwrap();
+            let photos = [
+                "IMG_20181006_111639_HDR",
+                "IMG_20181006_123854_HDR",
+                "IMG_20181006_124204_HDR",
+                "IMG_20181006_124440_HDR",
+            ];
+            for name in &photos {
+                fs::write(
+                    dir.join(format!("{}.jpg.supplemental-metad.json", name)),
+                    minimal_json,
+                )
+                .unwrap();
+                fs::write(dir.join(format!("{}.jpg", name)), b"fake jpg").unwrap();
+            }
+            fs::write(dir.join("metadata.json"), r#"{}"#).unwrap();
+        }
+
+        // Directory 2: Untitled(2) — HEIC files + metadata.json
+        {
+            let dir = test_dir.join("Untitled(2)");
+            fs::create_dir_all(&dir).unwrap();
+            let photos = ["IMG_3403", "IMG_3409"];
+            for name in &photos {
+                fs::write(
+                    dir.join(format!("{}.HEIC.supplemental-metadata.json", name)),
+                    minimal_json,
+                )
+                .unwrap();
+                fs::write(dir.join(format!("{}.HEIC", name)), b"fake heic").unwrap();
+            }
+            fs::write(dir.join("metadata.json"), r#"{}"#).unwrap();
+        }
+
+        // Directory 3: Untitled(17) — MP4 + suppl.json + metadata.json
+        {
+            let dir = test_dir.join("Untitled(17)");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("14fc4711-ebff-4d8b-b919-b8b2adbe0577.mp4.suppl.json"),
+                minimal_json,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("14fc4711-ebff-4d8b-b919-b8b2adbe0577.mp4"),
+                b"fake mp4",
+            )
+            .unwrap();
+            fs::write(dir.join("metadata.json"), r#"{}"#).unwrap();
+        }
+
+        // Directory 4: mixed regular JSONs + supplemental in the same directory
+        {
+            let dir = test_dir.join("Photos");
+            fs::create_dir_all(&dir).unwrap();
+            // Regular .json (should match via fast_track)
+            fs::write(
+                dir.join("PXL_20211013_220651983.jpg.json"),
+                minimal_json,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("PXL_20211013_220651983.jpg"),
+                b"fake jpg",
+            )
+            .unwrap();
+            // Supplemental (should match via normal)
+            fs::write(
+                dir.join("IMG_20160609_135804.jpg.supplemental-metadata.json"),
+                minimal_json,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("IMG_20160609_135804.jpg"),
+                b"fake jpg",
+            )
+            .unwrap();
+        }
+
+        let mut catalog =
+            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        // Expected: 4 + 2 + 1 + 2 = 9 JSONs
+        assert_eq!(
+            catalog.jsons.len(),
+            9,
+            "Expected 9 JSONs, got {}: {:?}",
+            catalog.jsons.len(),
+            catalog.jsons.keys()
+        );
+        // Expected: 4 + 2 + 1 + 2 = 9 media files
+        assert_eq!(
+            catalog.unmatched_files.len(),
+            9,
+            "Expected 9 media files, got {}",
+            catalog.unmatched_files.len()
+        );
+
+        catalog.solve_puzzle();
+
+        assert_eq!(
+            catalog.matched_files.len(),
+            9,
+            "Expected 9 matches, got {}. Unmatched JSONs: {:?}, Unmatched media: {:?}",
+            catalog.matched_files.len(),
+            catalog.unmatched_jsons,
+            catalog.unmatched_media,
+        );
+        assert!(
+            catalog.unmatched_jsons.is_empty(),
+            "Expected no unmatched JSONs, got: {:?}",
+            catalog.unmatched_jsons,
+        );
+        assert!(
+            catalog.unmatched_media.is_empty(),
+            "Expected no unmatched media, got: {:?}",
+            catalog.unmatched_media,
+        );
+
+        // Verify that matchNormal was used for the supplemental ones.
+        let normal_matches: Vec<_> = catalog
+            .matched_files
+            .iter()
+            .filter(|m| m.matcher_used == "matchNormal")
+            .collect();
+        assert!(
+            normal_matches.len() >= 7,
+            "Expected at least 7 matchNormal (7 supplemental JSONs), got {}",
+            normal_matches.len(),
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
     fn test_solve_puzzle_forgotten_duplicates_match() {
         let mut catalog = DirectoryCatalog::default();
         catalog.jsons.insert(
@@ -949,5 +1186,220 @@ mod tests {
             catalog.matched_files[0].matcher_used,
             "matchForgottenDuplicates",
         );
+    }
+
+    // === edited-variant matching ===
+
+    #[test]
+    fn test_pass_one_edited_variant_matches_original_metadata() {
+        // Google Photos `-edited` variants don't have their own JSON.
+        // They should inherit the metadata from the matched original.
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_edited_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+
+        let json_with_time = r#"{"title":"test","photoTakenTime":{"timestamp":"1710000000"}}"#;
+
+        // Original + JSON + edited variant in the same directory
+        fs::create_dir_all(test_dir.join("Photos")).unwrap();
+        fs::write(
+            test_dir.join("Photos").join("IMG_20180921_144948_HDR.jpg.supplemental-metad.json"),
+            json_with_time,
+        )
+        .unwrap();
+        fs::write(
+            test_dir.join("Photos").join("IMG_20180921_144948_HDR.jpg"),
+            b"original jpg",
+        )
+        .unwrap();
+        fs::write(
+            test_dir.join("Photos").join("IMG_20180921_144948_HDR-edited.jpg"),
+            b"edited jpg",
+        )
+        .unwrap();
+
+        let mut catalog =
+            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        assert_eq!(catalog.jsons.len(), 1, "1 JSON (supplemental)");
+        assert_eq!(catalog.unmatched_files.len(), 2, "2 media (original + edited)");
+
+        catalog.solve_puzzle();
+
+        assert_eq!(
+            catalog.matched_files.len(),
+            2,
+            "Expected 2 matches (original + edited), got {}. Unmatched: JSONs={:?}, media={:?}",
+            catalog.matched_files.len(),
+            catalog.unmatched_jsons,
+            catalog.unmatched_media,
+        );
+        assert!(
+            catalog.unmatched_jsons.is_empty(),
+            "No unmatched JSONs expected, got: {:?}",
+            catalog.unmatched_jsons,
+        );
+        assert!(
+            catalog.unmatched_media.is_empty(),
+            "No unmatched media expected, got: {:?}",
+            catalog.unmatched_media,
+        );
+
+        // Check matchers used
+        let normal = catalog.matched_files.iter().find(|m| m.matcher_used == "matchNormal");
+        let edited = catalog.matched_files.iter().find(|m| m.matcher_used == "matchEditedName");
+        assert!(normal.is_some(), "Original should match via matchNormal");
+        assert!(edited.is_some(), "Edited should match via matchEditedName");
+
+        // The edited variant should have the same metadata (including timestamp)
+        let edited_asset = edited.unwrap();
+        assert!(edited_asset.metadata.photo_taken_time.is_some());
+        assert_eq!(
+            edited_asset.metadata.photo_taken_time.as_ref().unwrap().timestamp,
+            "1710000000",
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_pass_one_edited_variant_heic() {
+        // Same as above but with HEIC files (as in Photos from 2025)
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_edited_heic_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+
+        let json_with_time = r#"{"title":"test","photoTakenTime":{"timestamp":"1710000000"}}"#;
+
+        fs::create_dir_all(test_dir.join("Photos from 2025")).unwrap();
+        fs::write(
+            test_dir.join("Photos from 2025").join("IMG_1517.HEIC.supplemental-metadata.json"),
+            json_with_time,
+        )
+        .unwrap();
+        fs::write(
+            test_dir.join("Photos from 2025").join("IMG_1517.HEIC"),
+            b"original heic",
+        )
+        .unwrap();
+        fs::write(
+            test_dir.join("Photos from 2025").join("IMG_1517-edited.HEIC"),
+            b"edited heic",
+        )
+        .unwrap();
+
+        let mut catalog =
+            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        catalog.solve_puzzle();
+
+        assert_eq!(catalog.matched_files.len(), 2);
+        assert!(catalog.unmatched_jsons.is_empty());
+        assert!(catalog.unmatched_media.is_empty());
+
+        let edited = catalog
+            .matched_files
+            .iter()
+            .find(|m| m.matcher_used == "matchEditedName")
+            .expect("Edited variant should be matched");
+        assert!(edited.metadata.photo_taken_time.is_some());
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_cross_directory_duplicates_among_matched_files() {
+        // Two directories each have the same file (name + size) with its own JSON.
+        // Both should match locally, then the cross-directory duplicate detection
+        // should flag the second copy as a duplicate (only one gets metadata written).
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_cross_dup_matched_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+
+        let minimal_json = r#"{"title":"test"}"#;
+        let file_content = b"identical bytes";
+
+        // Directory 1: Photos from 2018
+        fs::create_dir_all(test_dir.join("Photos from 2018")).unwrap();
+        fs::write(
+            test_dir
+                .join("Photos from 2018")
+                .join("IMG_20181006_111639_HDR.jpg.supplemental-metad.json"),
+            minimal_json,
+        )
+        .unwrap();
+        fs::write(
+            test_dir
+                .join("Photos from 2018")
+                .join("IMG_20181006_111639_HDR.jpg"),
+            file_content,
+        )
+        .unwrap();
+
+        // Directory 2: Untitled(11) — same file name and content
+        fs::create_dir_all(test_dir.join("Untitled(11)")).unwrap();
+        fs::write(
+            test_dir
+                .join("Untitled(11)")
+                .join("IMG_20181006_111639_HDR.jpg.supplemental-metad.json"),
+            minimal_json,
+        )
+        .unwrap();
+        fs::write(
+            test_dir
+                .join("Untitled(11)")
+                .join("IMG_20181006_111639_HDR.jpg"),
+            file_content,
+        )
+        .unwrap();
+
+        let mut catalog =
+            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        assert_eq!(catalog.jsons.len(), 2);
+        assert_eq!(catalog.unmatched_files.len(), 2);
+
+        catalog.solve_puzzle();
+
+        // Both copies matched locally first — no unmatched JSONs.
+        assert!(
+            catalog.unmatched_jsons.is_empty(),
+            "No unmatched JSONs expected, got: {:?}",
+            catalog.unmatched_jsons,
+        );
+
+        // One copy kept as matched, the other flagged as duplicate.
+        assert_eq!(
+            catalog.matched_files.len(),
+            1,
+            "1 original should be kept, got {} matches",
+            catalog.matched_files.len(),
+        );
+        assert_eq!(
+            catalog.duplicates.len(),
+            1,
+            "1 duplicate expected, got {}",
+            catalog.duplicates.len(),
+        );
+
+        // The duplicate should be the Untitled(11) copy (alphabetically after Photos from 2018).
+        assert!(
+            catalog.duplicates[0].duplicate.contains("Untitled(11)"),
+            "Untitled(11) copy should be the duplicate, got: {}",
+            catalog.duplicates[0].duplicate,
+        );
+        assert!(
+            catalog.duplicates[0].original.contains("Photos from 2018"),
+            "Photos from 2018 copy should be the original, got: {}",
+            catalog.duplicates[0].original,
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
     }
 }
