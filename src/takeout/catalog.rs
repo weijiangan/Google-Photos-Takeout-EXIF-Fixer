@@ -291,8 +291,13 @@ impl DirectoryCatalog {
                         continue;
                     }
 
-                    // Also rename any JSON sidecar that starts with the old filename.
-                    if let Some(_parent) = old_path.parent() {
+                    // Re-key any JSON sidecars in the same directory whose
+                    // filename starts with the old name, so they continue to
+                    // match the renamed media file.  We only update the
+                    // in-memory catalog — the JSON files on disk are left
+                    // as-is (they've already been parsed; only the media file
+                    // needs to actually be renamed for ExifTool to accept it).
+                    if let Some(parent) = old_path.parent() {
                         let old_fname = old_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -301,38 +306,34 @@ impl DirectoryCatalog {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("");
-                        // The catalog JSONs keyed by rel_stem — find entries
-                        // whose key's filename portion starts with old_fname.
-                        let mut json_rename_ops: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+                        let mut json_rekeys: Vec<(String, String, PathBuf)> = Vec::new();
                         for (jkey, jpath) in &catalog.json_paths {
+                            if jpath.parent() != Some(parent) {
+                                continue;
+                            }
                             if let Some(jfname) = jpath.file_name().and_then(|n| n.to_str()) {
                                 if jfname.starts_with(old_fname) {
                                     let rest = &jfname[old_fname.len()..];
                                     let new_jfname = format!("{}{}", new_fname, rest);
                                     let new_jpath = jpath.with_file_name(&new_jfname);
-                                    json_rename_ops.push((
+                                    let new_jkey = rel_stem(&new_jpath, input_dir);
+                                    json_rekeys.push((
                                         jkey.clone(),
-                                        jpath.clone(),
+                                        new_jkey,
                                         new_jpath,
                                     ));
                                 }
                             }
                         }
-                        for (jkey, old_jpath, new_jpath) in json_rename_ops {
-                            if let Err(e) = std::fs::rename(&old_jpath, &new_jpath) {
-                                tracing::error!(
-                                    "Failed to rename JSON {} → {}: {}",
-                                    old_jpath.display(),
-                                    new_jpath.display(),
-                                    e,
+                        for (old_jkey, new_jkey, new_jpath) in json_rekeys {
+                            if let Some(meta) = catalog.jsons.remove(&old_jkey) {
+                                catalog.json_paths.remove(&old_jkey);
+                                tracing::debug!(
+                                    "Re-keyed JSON {} → {}",
+                                    old_jkey,
+                                    new_jkey,
                                 );
-                            } else if let Some(meta) = catalog.jsons.remove(&jkey) {
-                                let new_jkey = rel_stem(&new_jpath, input_dir);
-                                json_renames
-                                    .push((new_jkey.clone(), (meta, new_jpath.clone())));
-                                catalog
-                                    .json_paths
-                                    .insert(new_jkey, new_jpath);
+                                json_renames.push((new_jkey.clone(), (meta, new_jpath)));
                             }
                         }
                     }
@@ -1607,6 +1608,85 @@ mod tests {
         assert_eq!(
             variant.metadata.photo_taken_time.as_ref().unwrap().timestamp,
             "1617966112",
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_extension_mismatch_media_renamed_json_rekeyed_in_memory() {
+        // When a media file has the wrong extension (e.g. a JPEG saved as
+        // .PNG), the media file is renamed on disk so ExifTool can write to
+        // it.  The associated JSON sidecars, however, are only re-keyed in
+        // the catalog's in-memory maps — the JSON files on disk stay as-is
+        // (they were already parsed and are never read again).
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_catalog_ext_mismatch_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+
+        // Write a file that looks like a JPEG (magic bytes FF D8 FF) but has
+        // a .PNG extension.
+        let jpeg_header = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10,
+            0x4A, 0x46, 0x49, 0x46, 0x00, 0x01];
+        let media_old = test_dir.join("IMG_1234.PNG");
+        fs::write(&media_old, &jpeg_header).unwrap();
+
+        // JSON sidecar matching the OLD filename.
+        let json_old = test_dir.join("IMG_1234.PNG.json");
+        let json_content = r#"{"title":"mismatch test","photoTakenTime":{"timestamp":"1700000000","formatted":"Nov 15, 2023, 12:00:00 AM UTC"}}"#;
+        fs::write(&json_old, json_content).unwrap();
+
+        let catalog =
+            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+
+        // Media file should be renamed on disk.
+        let media_new = test_dir.join("IMG_1234.jpg");
+        assert!(
+            media_new.exists(),
+            "Media file should be renamed to .jpg on disk"
+        );
+        assert!(
+            !media_old.exists(),
+            "Old .PNG media file should no longer exist"
+        );
+
+        // JSON file on disk should NOT be renamed.
+        assert!(
+            json_old.exists(),
+            "JSON file on disk should NOT be renamed"
+        );
+
+        // Catalog: JSON should be re-keyed under the new basename.
+        assert!(
+            catalog.jsons.contains_key("IMG_1234.jpg"),
+            "JSON should be re-keyed to 'IMG_1234.jpg' in catalog, got keys: {:?}",
+            catalog.jsons.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !catalog.jsons.contains_key("IMG_1234.PNG"),
+            "Old JSON key 'IMG_1234.PNG' should be removed from catalog"
+        );
+
+        // Catalog: media should be under the new key.
+        assert!(
+            catalog.unmatched_files.contains_key("IMG_1234.jpg"),
+            "Media should be keyed as 'IMG_1234.jpg', got keys: {:?}",
+            catalog.unmatched_files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !catalog.unmatched_files.contains_key("IMG_1234.PNG"),
+            "Old media key 'IMG_1234.PNG' should be removed from catalog"
+        );
+
+        // The metadata should be intact after re-key.
+        let meta = catalog.jsons.get("IMG_1234.jpg").unwrap();
+        assert!(meta.photo_taken_time.is_some());
+        assert_eq!(
+            meta.photo_taken_time.as_ref().unwrap().timestamp,
+            "1700000000"
         );
 
         let _ = fs::remove_dir_all(&test_dir);
