@@ -371,23 +371,37 @@ impl DirectoryCatalog {
             &mut all_remaining_media,
         );
 
-        // ---- edited-variant matching ----
-        // Google Photos `-edited` variants don't have their own JSON sidecars
-        // and share metadata with the original.  After all other matching is
-        // done, pair any remaining `-edited` media with the metadata from the
-        // already-matched original.
+        // ---- variant matching ----
+        // Google Photos edited / duplicate variants don't have their own JSON
+        // sidecars and share metadata with the original.  Two patterns:
+        //   1. `-edited` suffix:  IMG_1234-edited.jpg
+        //   2. `(N)` index:       IMG_1686(2).HEIC
+        // After all other matching is done, pair any remaining variants with
+        // the metadata from the already-matched original.
         if !all_remaining_media.is_empty() {
-            let mut edited_indices: Vec<usize> = Vec::new();
+            let mut variant_indices: Vec<usize> = Vec::new();
             let mut new_matches: Vec<MatchedAsset> = Vec::new();
             for (idx, (_, rmf)) in all_remaining_media.iter().enumerate() {
-                if let Some(edited_pos) = rmf.base_name.rfind("-edited") {
-                    let original_base = &rmf.base_name[..edited_pos];
+                let original_base = if let Some(pos) = rmf.base_name.rfind("-edited") {
+                    // -edited variant
+                    Some(rmf.base_name[..pos].to_string())
+                } else {
+                    // (N) index variant — use the same extraction as match_normal
+                    let (stripped, index) = crate::matcher::get_file_index(&rmf.base_name);
+                    if index.is_some() {
+                        Some(stripped)
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(ref orig) = original_base {
                     if let Some(matched) = self
                         .matched_files
                         .iter()
-                        .find(|m| m.file.base_name == original_base)
+                        .find(|m| m.file.base_name == *orig)
                     {
-                        edited_indices.push(idx);
+                        variant_indices.push(idx);
                         new_matches.push(MatchedAsset {
                             file: rmf.clone(),
                             metadata: matched.metadata.clone(),
@@ -398,7 +412,7 @@ impl DirectoryCatalog {
                 }
             }
             // Remove in reverse order to preserve earlier indices.
-            for idx in edited_indices.into_iter().rev() {
+            for idx in variant_indices.into_iter().rev() {
                 all_remaining_media.remove(idx);
             }
             self.matched_files.extend(new_matches);
@@ -1398,6 +1412,87 @@ mod tests {
             catalog.duplicates[0].original.contains("Photos from 2018"),
             "Photos from 2018 copy should be the original, got: {}",
             catalog.duplicates[0].original,
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_indexed_variant_inherits_original_metadata() {
+        // Google Photos `(N)` indexed variants (e.g. IMG_1686(2).HEIC) don't
+        // have their own JSON sidecars.  They should inherit metadata from the
+        // original (e.g. IMG_1686.HEIC).  This reproduces the scenario where
+        // IMG_1686(2).HEIC has no metadata at all.
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_indexed_variant_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+
+        let json_with_time =
+            r#"{"title":"test","photoTakenTime":{"timestamp":"1617966112"}}"#;
+
+        fs::create_dir_all(test_dir.join("Photos from 2021")).unwrap();
+        // Original + JSON
+        fs::write(
+            test_dir
+                .join("Photos from 2021")
+                .join("IMG_1686.HEIC.supplemental-metadata.json"),
+            json_with_time,
+        )
+        .unwrap();
+        fs::write(
+            test_dir
+                .join("Photos from 2021")
+                .join("IMG_1686.HEIC"),
+            b"original heic",
+        )
+        .unwrap();
+        // (2) variant — no JSON of its own, no metadata
+        fs::write(
+            test_dir
+                .join("Photos from 2021")
+                .join("IMG_1686(2).HEIC"),
+            b"variant heic",
+        )
+        .unwrap();
+
+        let mut catalog =
+            DirectoryCatalog::pass_one(&test_dir).expect("pass_one");
+
+        assert_eq!(catalog.jsons.len(), 1);
+        assert_eq!(catalog.unmatched_files.len(), 2);
+
+        catalog.solve_puzzle();
+
+        assert_eq!(
+            catalog.matched_files.len(),
+            2,
+            "Expected 2 matches (original + (2) variant), got {}",
+            catalog.matched_files.len(),
+        );
+        assert!(
+            catalog.unmatched_jsons.is_empty(),
+            "No unmatched JSONs, got: {:?}",
+            catalog.unmatched_jsons,
+        );
+        assert!(
+            catalog.unmatched_media.is_empty(),
+            "No unmatched media, got: {:?}",
+            catalog.unmatched_media,
+        );
+
+        // Both should have the same timestamp from the original's JSON.
+        let variant = catalog
+            .matched_files
+            .iter()
+            .find(|m| m.file.base_name == "IMG_1686(2)")
+            .expect("Indexed variant should be matched");
+        assert_eq!(variant.matcher_used, "matchEditedName");
+        assert!(variant.metadata.photo_taken_time.is_some());
+        assert_eq!(
+            variant.metadata.photo_taken_time.as_ref().unwrap().timestamp,
+            "1617966112",
         );
 
         let _ = fs::remove_dir_all(&test_dir);

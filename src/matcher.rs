@@ -6,7 +6,7 @@ use crate::media::types::SupportedMedia;
 ///
 /// Finds the last `(digits)` pattern and strips it from the name.
 /// Returns `(stripped_name, index_or_none)`.
-fn get_file_index(name: &str) -> (String, Option<u32>) {
+pub fn get_file_index(name: &str) -> (String, Option<u32>) {
     let p1 = name.rfind('(');
     if let Some(p1) = p1 {
         let p2 = name.rfind(')');
