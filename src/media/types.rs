@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaType {
@@ -30,5 +32,52 @@ impl SupportedMedia {
             "mp4" | "mov" | "mpg" | "m4v" => MediaType::Video,
             _ => MediaType::Unknown,
         }
+    }
+
+    /// Detect the actual file type from magic bytes (reads first 12 bytes).
+    /// Returns the correct lower-case extension, or `None` if detection fails.
+    pub fn detect_actual_extension(path: &Path) -> Option<String> {
+        let mut f = fs::File::open(path).ok()?;
+        let mut buf = [0u8; 12];
+        f.read_exact(&mut buf).ok()?;
+
+        // JPEG: FF D8 FF
+        if buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF {
+            return Some("jpg".to_string());
+        }
+        // PNG: 89 50 4E 47
+        if buf[0] == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47 {
+            return Some("png".to_string());
+        }
+        // HEIC/HEIF/MP4/MOV: ftyp box at offset 4
+        if &buf[4..8] == b"ftyp" {
+            let brand = &buf[8..12];
+            match brand {
+                b"heic" | b"heix" | b"heif" | b"hevm" | b"mif1" => return Some("heic".to_string()),
+                b"mp41" | b"mp42" | b"isom" | b"avc1" | b"iso2" => {
+                    return Some("mp4".to_string())
+                }
+                b"qt  " => return Some("mov".to_string()),
+                _ => {}
+            }
+        }
+        // GIF: 47 49 46 38
+        if &buf[0..4] == b"GIF8" {
+            return Some("gif".to_string());
+        }
+        // TIFF: little-endian (49 49 2A 00) or big-endian (4D 4D 00 2A)
+        if &buf[0..4] == b"II*\x00" || &buf[0..4] == b"MM\x00*" {
+            return Some("tiff".to_string());
+        }
+        // BMP: 42 4D
+        if &buf[0..2] == b"BM" {
+            return Some("bmp".to_string());
+        }
+        // WebP: RIFF....WEBP
+        if &buf[0..4] == b"RIFF" && buf.len() >= 12 && &buf[8..12] == b"WEBP" {
+            return Some("webp".to_string());
+        }
+
+        None
     }
 }

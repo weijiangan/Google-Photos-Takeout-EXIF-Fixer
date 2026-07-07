@@ -258,6 +258,120 @@ impl DirectoryCatalog {
             }
         }
 
+        // ---- fix extension mismatches ----
+        // Google Takeout sometimes exports files with wrong extensions
+        // (e.g. a JPEG saved as .PNG).  ExifTool refuses to write to such
+        // files.  Detect actual type from magic bytes and rename both the
+        // media file and its JSON sidecar before matching begins.
+        let mut media_renames: Vec<(String, MediaFile)> = Vec::new();
+        let mut json_renames: Vec<(String, (GoogleMetaData, PathBuf))> = Vec::new();
+        let mut keys_to_remove: Vec<String> = Vec::new();
+
+        for (key, mf) in &catalog.unmatched_files {
+            let current_ext = mf.extension.to_lowercase();
+            if let Some(actual_ext) = SupportedMedia::detect_actual_extension(&mf.path) {
+                if current_ext != actual_ext {
+                    let old_path = mf.path.clone();
+                    let new_path = old_path.with_extension(&actual_ext);
+
+                    tracing::warn!(
+                        "Extension mismatch: {} → {}",
+                        old_path.display(),
+                        new_path.display(),
+                    );
+
+                    // Rename the media file on disk.
+                    if let Err(e) = std::fs::rename(&old_path, &new_path) {
+                        tracing::error!(
+                            "Failed to rename {} → {}: {}",
+                            old_path.display(),
+                            new_path.display(),
+                            e,
+                        );
+                        continue;
+                    }
+
+                    // Also rename any JSON sidecar that starts with the old filename.
+                    if let Some(_parent) = old_path.parent() {
+                        let old_fname = old_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        let new_fname = new_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        // The catalog JSONs keyed by rel_stem — find entries
+                        // whose key's filename portion starts with old_fname.
+                        let mut json_rename_ops: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+                        for (jkey, jpath) in &catalog.json_paths {
+                            if let Some(jfname) = jpath.file_name().and_then(|n| n.to_str()) {
+                                if jfname.starts_with(old_fname) {
+                                    let rest = &jfname[old_fname.len()..];
+                                    let new_jfname = format!("{}{}", new_fname, rest);
+                                    let new_jpath = jpath.with_file_name(&new_jfname);
+                                    json_rename_ops.push((
+                                        jkey.clone(),
+                                        jpath.clone(),
+                                        new_jpath,
+                                    ));
+                                }
+                            }
+                        }
+                        for (jkey, old_jpath, new_jpath) in json_rename_ops {
+                            if let Err(e) = std::fs::rename(&old_jpath, &new_jpath) {
+                                tracing::error!(
+                                    "Failed to rename JSON {} → {}: {}",
+                                    old_jpath.display(),
+                                    new_jpath.display(),
+                                    e,
+                                );
+                            } else if let Some(meta) = catalog.jsons.remove(&jkey) {
+                                let new_jkey = rel_stem(&new_jpath, input_dir);
+                                json_renames
+                                    .push((new_jkey.clone(), (meta, new_jpath.clone())));
+                                catalog
+                                    .json_paths
+                                    .insert(new_jkey, new_jpath);
+                            }
+                        }
+                    }
+
+                    // Build the replacement MediaFile.
+                    let new_stem = new_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&mf.base_name)
+                        .to_string();
+                    let new_key = new_path
+                        .strip_prefix(input_dir)
+                        .unwrap_or(&new_path)
+                        .to_string_lossy()
+                        .to_string();
+                    let new_mf = MediaFile {
+                        path: new_path,
+                        base_name: new_stem,
+                        extension: actual_ext,
+                        file_size: mf.file_size,
+                    };
+                    keys_to_remove.push(key.clone());
+                    media_renames.push((new_key, new_mf));
+                }
+            }
+        }
+
+        // Apply the accumulated renames to the catalog.
+        for key in keys_to_remove {
+            catalog.unmatched_files.remove(&key);
+        }
+        for (new_key, mf) in media_renames {
+            catalog.unmatched_files.insert(new_key, mf);
+        }
+        for (new_key, (meta, path)) in json_renames {
+            catalog.jsons.insert(new_key.clone(), meta);
+            catalog.json_paths.insert(new_key, path);
+        }
+
         Ok(catalog)
     }
 
