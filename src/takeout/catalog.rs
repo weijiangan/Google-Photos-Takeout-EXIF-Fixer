@@ -109,7 +109,7 @@ impl DirectoryCatalog {
     /// - Skips files matching banned patterns (`.crdownload`, `.part`, `.tmp`)
     /// - Skips files with unsupported extensions
     /// - Tracks local duplicates (same qualified stem in the same directory)
-    pub fn pass_one(input_dir: &Path) -> Result<Self> {
+    pub fn pass_one(input_dir: &Path, dry_run: bool) -> Result<Self> {
         let mut catalog = DirectoryCatalog::default();
 
         // Track files per directory for local duplicate detection:
@@ -274,14 +274,14 @@ impl DirectoryCatalog {
                     let old_path = mf.path.clone();
                     let new_path = old_path.with_extension(&actual_ext);
 
-                    tracing::warn!(
-                        "Extension mismatch: {} → {}",
-                        old_path.display(),
-                        new_path.display(),
-                    );
-
-                    // Rename the media file on disk.
-                    if let Err(e) = std::fs::rename(&old_path, &new_path) {
+                    // Rename the media file on disk (skip during dry-run).
+                    if dry_run {
+                        tracing::warn!(
+                            "Extension mismatch (would rename): {} → {}",
+                            old_path.display(),
+                            new_path.display(),
+                        );
+                    } else if let Err(e) = std::fs::rename(&old_path, &new_path) {
                         tracing::error!(
                             "Failed to rename {} → {}: {}",
                             old_path.display(),
@@ -289,6 +289,12 @@ impl DirectoryCatalog {
                             e,
                         );
                         continue;
+                    } else {
+                        tracing::warn!(
+                            "Extension mismatch: {} → {}",
+                            old_path.display(),
+                            new_path.display(),
+                        );
                     }
 
                     // Re-key any JSON sidecars in the same directory whose
@@ -726,7 +732,7 @@ mod tests {
     #[test]
     fn test_pass_one_counts() {
         let test_dir = setup_catalog_test_dir("pass_one_counts");
-        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+        let catalog = DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         // 3 JSON files expected (metadata.json in Album2 skipped)
         assert_eq!(
@@ -757,7 +763,7 @@ mod tests {
     #[test]
     fn test_pass_one_skips_album_metadata() {
         let test_dir = setup_catalog_test_dir("skips_album_meta");
-        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+        let catalog = DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         // metadata.json in Album2 (subdirectory) must not appear as a JSON entry
         for key in catalog.jsons.keys() {
@@ -774,7 +780,7 @@ mod tests {
     #[test]
     fn test_pass_one_skips_failed_videos() {
         let test_dir = setup_catalog_test_dir("skips_failed_videos");
-        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+        let catalog = DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         // No file from "Failed Videos" should appear
         for file in catalog.unmatched_files.values() {
@@ -803,7 +809,7 @@ mod tests {
         fs::write(test_dir.join("IMG_9525.HEIC"), b"heic file").unwrap();
         fs::write(test_dir.join("IMG_9525.MP4"), b"mp4 file").unwrap();
 
-        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+        let catalog = DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         assert!(
             catalog.duplicates.is_empty(),
@@ -833,7 +839,7 @@ mod tests {
         // that same-stem+DIFFERENT-extension is NOT a duplicate (tested above).
         fs::write(test_dir.join("photo.jpg"), b"first").unwrap();
 
-        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+        let catalog = DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         // Just one file — no duplicate possible.
         assert!(catalog.duplicates.is_empty());
@@ -986,7 +992,7 @@ mod tests {
         fs::write(test_dir.join("dir_a").join("photo.jpg"), b"a").unwrap();
         fs::write(test_dir.join("dir_b").join("photo.jpg"), b"b").unwrap();
 
-        let catalog = DirectoryCatalog::pass_one(&test_dir).expect("pass_one");
+        let catalog = DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one");
 
         // Both JSONs should be present (keys: "dir_a/photo.jpg", "dir_b/photo.jpg").
         assert_eq!(catalog.jsons.len(), 2,
@@ -1093,7 +1099,7 @@ mod tests {
         .unwrap();
 
         let mut catalog =
-            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+            DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         // Both JSON and media should be collected.
         // JSON key = "Untitled(11)/IMG_20181006_111639_HDR.jpg.supplemental-metad"
@@ -1237,7 +1243,7 @@ mod tests {
         }
 
         let mut catalog =
-            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+            DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         // Expected: 4 + 2 + 1 + 2 = 9 JSONs
         assert_eq!(
@@ -1350,7 +1356,7 @@ mod tests {
         .unwrap();
 
         let mut catalog =
-            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+            DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         assert_eq!(catalog.jsons.len(), 1, "1 JSON (supplemental)");
         assert_eq!(catalog.unmatched_files.len(), 2, "2 media (original + edited)");
@@ -1422,7 +1428,7 @@ mod tests {
         .unwrap();
 
         let mut catalog =
-            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+            DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         catalog.solve_puzzle();
 
@@ -1489,7 +1495,7 @@ mod tests {
         .unwrap();
 
         let mut catalog =
-            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+            DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         assert_eq!(catalog.jsons.len(), 2);
         assert_eq!(catalog.unmatched_files.len(), 2);
@@ -1573,7 +1579,7 @@ mod tests {
         .unwrap();
 
         let mut catalog =
-            DirectoryCatalog::pass_one(&test_dir).expect("pass_one");
+            DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one");
 
         assert_eq!(catalog.jsons.len(), 1);
         assert_eq!(catalog.unmatched_files.len(), 2);
@@ -1640,7 +1646,7 @@ mod tests {
         fs::write(&json_old, json_content).unwrap();
 
         let catalog =
-            DirectoryCatalog::pass_one(&test_dir).expect("pass_one should succeed");
+            DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         // Media file should be renamed on disk.
         let media_new = test_dir.join("IMG_1234.jpg");

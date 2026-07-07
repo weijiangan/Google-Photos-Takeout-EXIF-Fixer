@@ -253,7 +253,7 @@ impl Takeout {
             exiftool::check_exiftool_installed()?;
         }
 
-        let mut catalog = catalog::DirectoryCatalog::pass_one(input_dir)?;
+        let mut catalog = catalog::DirectoryCatalog::pass_one(input_dir, dry_run)?;
 
         // Populate stats before solve_puzzle consumes the maps.
         let mut stats = ProcessingStats {
