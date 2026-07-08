@@ -270,7 +270,7 @@ impl DirectoryCatalog {
         for (key, mf) in &catalog.unmatched_files {
             let current_ext = mf.extension.to_lowercase();
             if let Some(actual_ext) = SupportedMedia::detect_actual_extension(&mf.path) {
-                if current_ext != actual_ext {
+                if current_ext != actual_ext.to_lowercase() {
                     let old_path = mf.path.clone();
                     let new_path = old_path.with_extension(&actual_ext);
 
@@ -1649,10 +1649,10 @@ mod tests {
             DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
 
         // Media file should be renamed on disk.
-        let media_new = test_dir.join("IMG_1234.jpg");
+        let media_new = test_dir.join("IMG_1234.JPG");
         assert!(
             media_new.exists(),
-            "Media file should be renamed to .jpg on disk"
+            "Media file should be renamed to .JPG on disk"
         );
         assert!(
             !media_old.exists(),
@@ -1667,8 +1667,8 @@ mod tests {
 
         // Catalog: JSON should be re-keyed under the new basename.
         assert!(
-            catalog.jsons.contains_key("IMG_1234.jpg"),
-            "JSON should be re-keyed to 'IMG_1234.jpg' in catalog, got keys: {:?}",
+            catalog.jsons.contains_key("IMG_1234.JPG"),
+            "JSON should be re-keyed to 'IMG_1234.JPG' in catalog, got keys: {:?}",
             catalog.jsons.keys().collect::<Vec<_>>()
         );
         assert!(
@@ -1678,8 +1678,8 @@ mod tests {
 
         // Catalog: media should be under the new key.
         assert!(
-            catalog.unmatched_files.contains_key("IMG_1234.jpg"),
-            "Media should be keyed as 'IMG_1234.jpg', got keys: {:?}",
+            catalog.unmatched_files.contains_key("IMG_1234.JPG"),
+            "Media should be keyed as 'IMG_1234.JPG', got keys: {:?}",
             catalog.unmatched_files.keys().collect::<Vec<_>>()
         );
         assert!(
@@ -1688,7 +1688,7 @@ mod tests {
         );
 
         // The metadata should be intact after re-key.
-        let meta = catalog.jsons.get("IMG_1234.jpg").unwrap();
+        let meta = catalog.jsons.get("IMG_1234.JPG").unwrap();
         assert!(meta.photo_taken_time.is_some());
         assert_eq!(
             meta.photo_taken_time.as_ref().unwrap().timestamp,
