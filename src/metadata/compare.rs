@@ -63,10 +63,36 @@ pub fn build_comparison(
     let mut fields: Vec<FieldComparison> = Vec::new();
 
     // ---- Timestamp ----
+    // JSON timestamps are UTC epoch seconds.  Compare with existing values
+    // in an offset-aware way: if the file has local time + an offset tag,
+    // normalise back to UTC before comparing so we don't flag equivalent
+    // times as conflicts.  When writing, we always write UTC directly and
+    // delete any stale OffsetTime* tags.
     if let Some(ref ts_obj) = metadata.photo_taken_time {
         if let Some(dt) = ts_obj.to_datetime() {
             let would_write = dt.format("%Y:%m:%d %H:%M:%S").to_string();
             let json_epoch: Option<i64> = ts_obj.timestamp.parse().ok();
+
+            // Normalise existing DateTimeOriginal to UTC for comparison:
+            // if the file has an OffsetTimeOriginal tag, subtract its
+            // offset from the stored epoch to recover the UTC time.
+            let existing_utc_epoch = existing.datetime_original.map(|epoch| {
+                if let Some(ref existing_offset) = existing.offset_time_original {
+                    let esign = if existing_offset.starts_with('-') { -1 } else { 1 };
+                    let erest = existing_offset.trim_start_matches(&['+', '-'][..]);
+                    let eparts: Vec<&str> = erest.split(':').collect();
+                    if eparts.len() == 2 {
+                        let eh: i64 = eparts[0].parse().unwrap_or(0);
+                        let em: i64 = eparts[1].parse().unwrap_or(0);
+                        let e_minutes = esign as i64 * (eh * 60 + em);
+                        epoch - e_minutes * 60
+                    } else {
+                        epoch
+                    }
+                } else {
+                    epoch
+                }
+            });
 
             let existing_display = existing.datetime_original.and_then(|e| {
                 Utc.timestamp_opt(e, 0)
@@ -74,14 +100,14 @@ pub fn build_comparison(
                     .map(|dt| dt.format("%Y:%m:%d %H:%M:%S").to_string())
             });
 
-            let status = match (&existing_display, json_epoch) {
-                (Some(_), Some(json_ts)) if existing.datetime_original == Some(json_ts) => {
-                    ComparisonStatus::NoChange
-                }
+            let status = match (&existing_utc_epoch, json_epoch) {
+                (Some(e), Some(j)) if *e == j => ComparisonStatus::NoChange,
                 (Some(_), Some(_)) => ComparisonStatus::WouldChange,
                 (None, Some(_)) => ComparisonStatus::WouldAdd,
                 _ => ComparisonStatus::WouldAdd,
             };
+
+            let ts_changing = status != ComparisonStatus::NoChange;
 
             fields.push(FieldComparison {
                 field_name: "DateTimeOriginal".to_string(),
@@ -89,6 +115,35 @@ pub fn build_comparison(
                 would_write: Some(would_write),
                 status,
             });
+
+            // When the timestamp is changing, show that any existing
+            // OffsetTime* tags will be deleted.
+            if ts_changing {
+                if existing.offset_time_original.is_some() {
+                    fields.push(FieldComparison {
+                        field_name: "OffsetTimeOriginal".to_string(),
+                        existing: existing.offset_time_original.clone(),
+                        would_write: Some("(deleted)".to_string()),
+                        status: ComparisonStatus::WouldChange,
+                    });
+                }
+                if existing.offset_time_digitized.is_some() {
+                    fields.push(FieldComparison {
+                        field_name: "OffsetTimeDigitized".to_string(),
+                        existing: existing.offset_time_digitized.clone(),
+                        would_write: Some("(deleted)".to_string()),
+                        status: ComparisonStatus::WouldChange,
+                    });
+                }
+                if existing.offset_time.is_some() {
+                    fields.push(FieldComparison {
+                        field_name: "OffsetTime".to_string(),
+                        existing: existing.offset_time.clone(),
+                        would_write: Some("(deleted)".to_string()),
+                        status: ComparisonStatus::WouldChange,
+                    });
+                }
+            }
         }
     }
 
@@ -157,6 +212,10 @@ pub fn build_exiftool_args_from_comparison(cmp: &AssetComparison) -> Vec<String>
                     args.push(format!("-DateTimeOriginal={w}"));
                     args.push(format!("-DateTimeDigitized={w}"));
                     args.push(format!("-DateTime={w}"));
+                    // Delete any stale OffsetTime* tags — we write UTC.
+                    args.push("-OffsetTimeOriginal=".to_string());
+                    args.push("-OffsetTimeDigitized=".to_string());
+                    args.push("-OffsetTime=".to_string());
                     // Also stamp the filesystem modification time.
                     args.push(format!("-FileModifyDate={w}"));
                     // FileCreateDate is macOS/Windows only — skip on
@@ -187,6 +246,12 @@ pub fn build_exiftool_args_from_comparison(cmp: &AssetComparison) -> Vec<String>
                         args.push(format!("-GPSLongitudeRef={r}"));
                     }
                 }
+            }
+            "OffsetTimeOriginal" | "OffsetTimeDigitized" | "OffsetTime" => {
+                // These fields are only present when the timestamp is
+                // changing — always delete (empty value), regardless of
+                // the display string in would_write.
+                args.push(format!("-{}=", field.field_name));
             }
             "GPSAltitude" => {
                 if let Some(ref w) = field.would_write {
@@ -278,6 +343,9 @@ mod tests {
     ) -> ExistingExif {
         ExistingExif {
             datetime_original: ts,
+            offset_time_original: None,
+            offset_time_digitized: None,
+            offset_time: None,
             gps_latitude: lat,
             gps_longitude: lon,
             gps_altitude: alt,
@@ -293,14 +361,23 @@ mod tests {
             longitude: -122.4194,
             altitude: 16.0,
         }));
-        let ex = existing(
-            Some(1615811430),
+        // Longitude -122.4 → offset -08:00.
+        // JSON UTC 1615811430 → local time = 1615811430 - 28800 = 1615782630.
+        let utc: i64 = 1615811430;
+        let local = utc - 28800; // offset -08:00
+        let mut ex = existing(
+            Some(local),
             Some(37.7749),
             Some(-122.4194),
             Some(16.0),
         );
+        ex.offset_time_original = Some("-08:00".to_string());
+        ex.offset_time_digitized = Some("-08:00".to_string());
+        ex.offset_time = Some("-08:00".to_string());
         let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        // Timestamp matches → no offset fields added.
         assert!(c.fields.iter().all(|f| f.status == ComparisonStatus::NoChange));
+        assert!(c.fields.iter().all(|f| !f.field_name.starts_with("Offset")));
     }
 
     #[test]
@@ -342,7 +419,7 @@ mod tests {
             Some(16.0),
         );
         let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
-        // Only timestamp field, no GPS fields.
+        // Timestamp unchanged (NoChange) → only DateTimeOriginal, no offset fields.
         assert_eq!(c.fields.len(), 1);
         assert_eq!(c.fields[0].field_name, "DateTimeOriginal");
     }

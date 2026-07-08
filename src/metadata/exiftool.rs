@@ -22,15 +22,22 @@ pub fn check_exiftool_installed() -> Result<PathBuf> {
 /// Always includes `-overwrite_original`.  Timestamp and GPS args are added
 /// only when the corresponding fields are present in `metadata`.
 ///
+/// Timestamps are written in UTC as stored in the Google Photos JSON.
+/// Any existing `OffsetTime*` tags are removed to avoid stale timezone
+/// information.
+///
 /// GPS data is written in decimal format (exiftool accepts floats directly,
 /// no manual DMS conversion needed).  Altitude uses rational format.
-pub fn build_exiftool_args(metadata: &GoogleMetaData, file_path: &Path) -> Vec<String> {
+pub fn build_exiftool_args(
+    metadata: &GoogleMetaData,
+    file_path: &Path,
+) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
 
     // Always overwrite the original file in-place.
     args.push("-overwrite_original".to_string());
 
-    // ---- timestamp ----
+    // ---- timestamp (UTC, as stored in the JSON) ----
     if let Some(ts) = metadata
         .photo_taken_time
         .as_ref()
@@ -40,6 +47,12 @@ pub fn build_exiftool_args(metadata: &GoogleMetaData, file_path: &Path) -> Vec<S
         args.push(format!("-DateTimeOriginal={exif_date}"));
         args.push(format!("-DateTimeDigitized={exif_date}"));
         args.push(format!("-DateTime={exif_date}"));
+
+        // Remove any existing OffsetTime* tags — they would be stale since
+        // we're writing UTC timestamps directly.
+        args.push("-OffsetTimeOriginal=".to_string());
+        args.push("-OffsetTimeDigitized=".to_string());
+        args.push("-OffsetTime=".to_string());
     }
 
     // ---- GPS (geo_data_exif preferred, fallback to geo_data) ----
@@ -256,6 +269,12 @@ pub fn write_metadata_batch(
 pub struct ExistingExif {
     /// `DateTimeOriginal` as epoch seconds, or `None` if absent.
     pub datetime_original: Option<i64>,
+    /// `OffsetTimeOriginal` string (e.g. `"+08:00"`), or `None` if absent.
+    pub offset_time_original: Option<String>,
+    /// `OffsetTimeDigitized` string (e.g. `"+08:00"`), or `None` if absent.
+    pub offset_time_digitized: Option<String>,
+    /// `OffsetTime` string (e.g. `"+08:00"`), or `None` if absent.
+    pub offset_time: Option<String>,
     /// `GPSLatitude` in decimal degrees, or `None` if absent.
     pub gps_latitude: Option<f64>,
     /// `GPSLongitude` in decimal degrees, or `None` if absent.
@@ -280,6 +299,9 @@ pub fn read_existing_metadata(file_path: &Path) -> Result<ExistingExif> {
         .args([
             "-n",
             "-DateTimeOriginal",
+            "-OffsetTimeOriginal",
+            "-OffsetTimeDigitized",
+            "-OffsetTime",
             "-GPSLatitude",
             "-GPSLongitude",
             "-GPSAltitude",
@@ -324,6 +346,9 @@ pub fn read_existing_metadata_batch(
     cmd.arg("-n")
         .arg("-json")
         .arg("-DateTimeOriginal")
+        .arg("-OffsetTimeOriginal")
+        .arg("-OffsetTimeDigitized")
+        .arg("-OffsetTime")
         .arg("-GPSLatitude")
         .arg("-GPSLongitude")
         .arg("-GPSAltitude");
@@ -355,6 +380,12 @@ struct ExifJsonRecord {
     source_file: String,
     #[serde(rename = "DateTimeOriginal")]
     date_time_original: Option<serde_json::Value>,
+    #[serde(rename = "OffsetTimeOriginal")]
+    offset_time_original: Option<String>,
+    #[serde(rename = "OffsetTimeDigitized")]
+    offset_time_digitized: Option<String>,
+    #[serde(rename = "OffsetTime")]
+    offset_time: Option<String>,
     #[serde(rename = "GPSLatitude")]
     gps_latitude: Option<serde_json::Value>,
     #[serde(rename = "GPSLongitude")]
@@ -377,6 +408,9 @@ fn parse_exiftool_json_output(
         let path = std::path::PathBuf::from(&rec.source_file);
         let exif = ExistingExif {
             datetime_original: json_number_to_i64(&rec.date_time_original),
+            offset_time_original: rec.offset_time_original,
+            offset_time_digitized: rec.offset_time_digitized,
+            offset_time: rec.offset_time,
             gps_latitude: json_number_to_f64(&rec.gps_latitude),
             gps_longitude: json_number_to_f64(&rec.gps_longitude),
             gps_altitude: json_number_to_f64(&rec.gps_altitude),
@@ -469,6 +503,15 @@ fn parse_exiftool_read_output(output: &str) -> ExistingExif {
                     exif.gps_altitude = Some(alt);
                 }
             }
+            "offsettimeoriginal" => {
+                exif.offset_time_original = Some(value.to_string());
+            }
+            "offsettimedigitized" => {
+                exif.offset_time_digitized = Some(value.to_string());
+            }
+            "offsettime" => {
+                exif.offset_time = Some(value.to_string());
+            }
             _ => {} // Ignore unexpected tags.
         }
     }
@@ -511,7 +554,12 @@ mod tests {
         let args = build_exiftool_args(&meta, Path::new("photo.jpg"));
 
         assert!(args.contains(&"-overwrite_original".to_string()));
+        // Timestamp written as UTC directly.
         assert!(args.contains(&"-DateTimeOriginal=2021:01:01 00:00:00".to_string()));
+        // OffsetTime* tags deleted (empty value).
+        assert!(args.contains(&"-OffsetTimeOriginal=".to_string()));
+        assert!(args.contains(&"-OffsetTimeDigitized=".to_string()));
+        assert!(args.contains(&"-OffsetTime=".to_string()));
         assert!(args.contains(&"-GPSLatitude=37.7749".to_string()));
         assert!(args.contains(&"-GPSLatitudeRef=N".to_string()));
         assert!(args.contains(&"-GPSLongitude=122.4194".to_string()));
@@ -525,7 +573,10 @@ mod tests {
         let meta = sample_meta(Some("1609459200"), None, None);
         let args = build_exiftool_args(&meta, Path::new("photo.jpg"));
 
+        // Timestamp written as UTC directly.
         assert!(args.contains(&"-DateTimeOriginal=2021:01:01 00:00:00".to_string()));
+        // OffsetTime* tags deleted.
+        assert!(args.contains(&"-OffsetTimeOriginal=".to_string()));
         // No GPS args.
         for a in &args {
             assert!(!a.starts_with("-GPS"), "unexpected GPS arg: {a}");
