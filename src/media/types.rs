@@ -34,6 +34,19 @@ impl SupportedMedia {
         }
     }
 
+    /// Map variant extensions to their canonical lowercase form so that
+    /// `.jpeg` / `.jpg`, `.heif` / `.heic`, and `.tif` / `.tiff` are not
+    /// flagged as mismatches for the same underlying format.
+    pub fn canonical_ext(ext: &str) -> String {
+        let lower = ext.to_lowercase();
+        match lower.as_str() {
+            "jpeg" => "jpg".to_string(),
+            "heif" => "heic".to_string(),
+            "tif" => "tiff".to_string(),
+            _ => lower,
+        }
+    }
+
     /// Detect the actual file type from magic bytes (reads first 12 bytes).
     /// Returns the correct extension (uppercase, matching iPhone/camera conventions),
     /// or `None` if detection fails.
@@ -80,5 +93,40 @@ impl SupportedMedia {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_canonical_ext_jpeg_maps_to_jpg() {
+        assert_eq!(SupportedMedia::canonical_ext("jpeg"), "jpg");
+        assert_eq!(SupportedMedia::canonical_ext("JPEG"), "jpg");
+        assert_eq!(SupportedMedia::canonical_ext("JPG"), "jpg");
+        assert_eq!(SupportedMedia::canonical_ext("jpg"), "jpg");
+    }
+
+    #[test]
+    fn test_canonical_ext_heif_maps_to_heic() {
+        assert_eq!(SupportedMedia::canonical_ext("heif"), "heic");
+        assert_eq!(SupportedMedia::canonical_ext("HEIF"), "heic");
+        assert_eq!(SupportedMedia::canonical_ext("HEIC"), "heic");
+    }
+
+    #[test]
+    fn test_canonical_ext_tif_maps_to_tiff() {
+        assert_eq!(SupportedMedia::canonical_ext("tif"), "tiff");
+        assert_eq!(SupportedMedia::canonical_ext("TIF"), "tiff");
+        assert_eq!(SupportedMedia::canonical_ext("TIFF"), "tiff");
+    }
+
+    #[test]
+    fn test_canonical_ext_passthrough() {
+        assert_eq!(SupportedMedia::canonical_ext("png"), "png");
+        assert_eq!(SupportedMedia::canonical_ext("PNG"), "png");
+        assert_eq!(SupportedMedia::canonical_ext("mp4"), "mp4");
+        assert_eq!(SupportedMedia::canonical_ext("mov"), "mov");
     }
 }

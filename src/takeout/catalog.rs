@@ -268,9 +268,9 @@ impl DirectoryCatalog {
         let mut keys_to_remove: Vec<String> = Vec::new();
 
         for (key, mf) in &catalog.unmatched_files {
-            let current_ext = mf.extension.to_lowercase();
+            let current_ext = SupportedMedia::canonical_ext(&mf.extension);
             if let Some(actual_ext) = SupportedMedia::detect_actual_extension(&mf.path) {
-                if current_ext != actual_ext.to_lowercase() {
+                if current_ext != SupportedMedia::canonical_ext(&actual_ext) {
                     let old_path = mf.path.clone();
                     let new_path = old_path.with_extension(&actual_ext);
 
@@ -1693,6 +1693,42 @@ mod tests {
         assert_eq!(
             meta.photo_taken_time.as_ref().unwrap().timestamp,
             "1700000000"
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_extension_mismatch_variant_spellings_not_renamed() {
+        // .jpeg / .jpg, .heif / .heic, .tif / .tiff are the same format —
+        // they should NOT be flagged as extension mismatches.
+        let id = CATALOG_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let test_dir =
+            PathBuf::from(tmp).join(format!("gphotos_catalog_variant_ext_{}", id));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+
+        // A .jpeg file containing JPEG magic bytes.
+        let jpeg_header = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10,
+            0x4A, 0x46, 0x49, 0x46, 0x00, 0x01];
+        let media_path = test_dir.join("photo.jpeg");
+        fs::write(&media_path, &jpeg_header).unwrap();
+
+        let catalog =
+            DirectoryCatalog::pass_one(&test_dir, false).expect("pass_one should succeed");
+
+        // File should still exist at the original path — not renamed.
+        assert!(
+            media_path.exists(),
+            ".jpeg file should NOT be renamed — it's a valid JPEG extension"
+        );
+
+        // Catalog should have it keyed as "photo.jpeg", not "photo.JPG".
+        assert!(
+            catalog.unmatched_files.contains_key("photo.jpeg"),
+            "Media should be keyed as 'photo.jpeg', got keys: {:?}",
+            catalog.unmatched_files.keys().collect::<Vec<_>>()
         );
 
         let _ = fs::remove_dir_all(&test_dir);
