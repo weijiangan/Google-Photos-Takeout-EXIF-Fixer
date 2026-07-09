@@ -423,12 +423,30 @@ fn parse_exiftool_json_output(
 /// Convert a `serde_json::Value` that is either a number or a numeric
 /// string to `i64`.  exiftool `-n -json` produces numbers, but some
 /// versions emit strings — handle both.
+///
+/// As a fallback, also parses EXIF date-time strings (`YYYY:MM:DD HH:MM:SS`)
+/// and converts them to epoch seconds.
 fn json_number_to_i64(v: &Option<serde_json::Value>) -> Option<i64> {
     match v {
         Some(serde_json::Value::Number(n)) => n.as_i64(),
-        Some(serde_json::Value::String(s)) => s.parse().ok(),
+        Some(serde_json::Value::String(s)) => parse_datetime_to_epoch(s),
         _ => None,
     }
+}
+
+/// Parse a value that may be an epoch-second integer or an EXIF
+/// date-time string (`YYYY:MM:DD HH:MM:SS`).  Both forms appear in
+/// exiftool output depending on the version and tag.
+fn parse_datetime_to_epoch(s: &str) -> Option<i64> {
+    // Try raw epoch seconds first.
+    if let Ok(epoch) = s.parse::<i64>() {
+        return Some(epoch);
+    }
+    // Try EXIF date-time format: "YYYY:MM:DD HH:MM:SS"
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y:%m:%d %H:%M:%S") {
+        return Some(dt.and_utc().timestamp());
+    }
+    None
 }
 
 fn json_number_to_f64(v: &Option<serde_json::Value>) -> Option<f64> {
@@ -484,9 +502,7 @@ fn parse_exiftool_read_output(output: &str) -> ExistingExif {
 
         match tag_normalised.as_str() {
             "datetimeoriginal" => {
-                if let Ok(epoch) = value.parse::<i64>() {
-                    exif.datetime_original = Some(epoch);
-                }
+                exif.datetime_original = parse_datetime_to_epoch(value);
             }
             "gpslatitude" => {
                 if let Ok(lat) = value.parse::<f64>() {
