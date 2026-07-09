@@ -461,4 +461,176 @@ mod tests {
         assert_ne!(ComparisonStatus::NoChange, ComparisonStatus::WouldAdd);
         assert_ne!(ComparisonStatus::WouldAdd, ComparisonStatus::WouldChange);
     }
+
+    // ---- build_exiftool_args_from_comparison tests ----
+
+    #[test]
+    fn test_args_from_comparison_timestamp_change_deletes_offsets() {
+        // When the timestamp would change, offset deletion args are emitted.
+        let cmp = AssetComparison {
+            file_path: PathBuf::from("photo.jpg"),
+            matcher_used: "matchNormal".to_string(),
+            livephoto_partner: None,
+            fields: vec![
+                FieldComparison {
+                    field_name: "DateTimeOriginal".to_string(),
+                    existing: Some("2020:01:01 00:00:00".to_string()),
+                    would_write: Some("2021:01:01 00:00:00".to_string()),
+                    status: ComparisonStatus::WouldChange,
+                },
+            ],
+        };
+        let args = build_exiftool_args_from_comparison(&cmp);
+        assert!(args.contains(&"-DateTimeOriginal=2021:01:01 00:00:00".to_string()));
+        assert!(args.contains(&"-OffsetTimeOriginal=".to_string()));
+        assert!(args.contains(&"-OffsetTimeDigitized=".to_string()));
+        assert!(args.contains(&"-OffsetTime=".to_string()));
+        assert_eq!(args.last().unwrap(), "photo.jpg");
+    }
+
+    #[test]
+    fn test_args_from_comparison_timestamp_add_deletes_offsets() {
+        // When the timestamp would be added (no existing), offset deletion
+        // args are still emitted to ensure a clean slate.
+        let cmp = AssetComparison {
+            file_path: PathBuf::from("photo.jpg"),
+            matcher_used: "matchNormal".to_string(),
+            livephoto_partner: None,
+            fields: vec![
+                FieldComparison {
+                    field_name: "DateTimeOriginal".to_string(),
+                    existing: None,
+                    would_write: Some("2021:01:01 00:00:00".to_string()),
+                    status: ComparisonStatus::WouldAdd,
+                },
+            ],
+        };
+        let args = build_exiftool_args_from_comparison(&cmp);
+        assert!(args.contains(&"-DateTimeOriginal=2021:01:01 00:00:00".to_string()));
+        assert!(args.contains(&"-OffsetTimeOriginal=".to_string()));
+        assert!(args.contains(&"-OffsetTimeDigitized=".to_string()));
+        assert!(args.contains(&"-OffsetTime=".to_string()));
+    }
+
+    #[test]
+    fn test_args_from_comparison_no_timestamp_no_offsets() {
+        // GPS-only change — no timestamp, so no offset deletion args.
+        let cmp = AssetComparison {
+            file_path: PathBuf::from("photo.jpg"),
+            matcher_used: "matchNormal".to_string(),
+            livephoto_partner: None,
+            fields: vec![
+                FieldComparison {
+                    field_name: "GPSLatitude".to_string(),
+                    existing: None,
+                    would_write: Some("37.774900 N".to_string()),
+                    status: ComparisonStatus::WouldAdd,
+                },
+            ],
+        };
+        let args = build_exiftool_args_from_comparison(&cmp);
+        assert!(!args.iter().any(|a| a.starts_with("-OffsetTime")));
+        assert!(args.contains(&"-GPSLatitude=37.774900".to_string()));
+    }
+
+    #[test]
+    fn test_args_from_comparison_offset_field_emits_deletion() {
+        // When the comparison includes an OffsetTime* field (which only
+        // happens when the timestamp is changing and the file had an
+        // existing offset), the arg should be empty-value (=delete).
+        let cmp = AssetComparison {
+            file_path: PathBuf::from("photo.jpg"),
+            matcher_used: "matchNormal".to_string(),
+            livephoto_partner: None,
+            fields: vec![
+                FieldComparison {
+                    field_name: "DateTimeOriginal".to_string(),
+                    existing: Some("2020:01:01 00:00:00".to_string()),
+                    would_write: Some("2021:01:01 00:00:00".to_string()),
+                    status: ComparisonStatus::WouldChange,
+                },
+                FieldComparison {
+                    field_name: "OffsetTimeOriginal".to_string(),
+                    existing: Some("+08:00".to_string()),
+                    would_write: Some("(deleted)".to_string()),
+                    status: ComparisonStatus::WouldChange,
+                },
+                FieldComparison {
+                    field_name: "OffsetTimeDigitized".to_string(),
+                    existing: Some("+08:00".to_string()),
+                    would_write: Some("(deleted)".to_string()),
+                    status: ComparisonStatus::WouldChange,
+                },
+                FieldComparison {
+                    field_name: "OffsetTime".to_string(),
+                    existing: Some("+08:00".to_string()),
+                    would_write: Some("(deleted)".to_string()),
+                    status: ComparisonStatus::WouldChange,
+                },
+            ],
+        };
+        let args = build_exiftool_args_from_comparison(&cmp);
+        // Offset args should be empty value, not "(deleted)".
+        assert!(args.contains(&"-OffsetTimeOriginal=".to_string()));
+        assert!(args.contains(&"-OffsetTimeDigitized=".to_string()));
+        assert!(args.contains(&"-OffsetTime=".to_string()));
+        assert!(!args.iter().any(|a| a.contains("(deleted)")));
+    }
+
+    // ---- build_comparison + build_exiftool_args_from_comparison round-trip ----
+
+    #[test]
+    fn test_end_to_end_comparison_with_existing_offsets() {
+        // File has local time + offset, JSON has UTC — comparison should
+        // detect equivalence and produce NoChange (no args to write).
+        // 1609459200 = 2021-01-01 00:00:00 UTC
+        let m = meta(Some("1609459200"), None);
+        let utc: i64 = 1609459200;
+        let local = utc + 28800; // +08:00 local = 2021-01-01 08:00:00
+        let mut ex = existing(Some(local), None, None, None);
+        ex.offset_time_original = Some("+08:00".to_string());
+        ex.offset_time_digitized = Some("+08:00".to_string());
+        ex.offset_time = Some("+08:00".to_string());
+
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        // Should be NoChange — equivalent times.
+        assert!(c.fields.iter().all(|f| f.status == ComparisonStatus::NoChange));
+        assert!(c.fields.iter().all(|f| !f.field_name.starts_with("Offset")));
+
+        // Args should only have -overwrite_original + file path — no writes.
+        let args = build_exiftool_args_from_comparison(&c);
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "-overwrite_original");
+    }
+
+    #[test]
+    fn test_end_to_end_comparison_timestamp_mismatch_with_offsets() {
+        // File has local time + offset, JSON has a DIFFERENT UTC time —
+        // should detect WouldChange and emit offset deletion + new timestamp.
+        // 1609459200 = 2021-01-01 00:00:00 UTC
+        let m = meta(Some("1609459200"), None);
+        let local = 1000000000i64; // unrelated epoch
+        let mut ex = existing(Some(local), None, None, None);
+        ex.offset_time_original = Some("+08:00".to_string());
+        ex.offset_time_digitized = Some("+08:00".to_string());
+        ex.offset_time = Some("+08:00".to_string());
+
+        let c = build_comparison(Path::new("photo.jpg"), &ex, &m, "matchNormal");
+        // Should flag timestamp as WouldChange.
+        let ts = c.fields.iter().find(|f| f.field_name == "DateTimeOriginal").unwrap();
+        assert_eq!(ts.status, ComparisonStatus::WouldChange);
+        assert_eq!(ts.would_write.as_deref(), Some("2021:01:01 00:00:00"));
+
+        // Existing offsets should be shown as deleted.
+        let off = c.fields.iter().find(|f| f.field_name == "OffsetTimeOriginal").unwrap();
+        assert_eq!(off.status, ComparisonStatus::WouldChange);
+        assert_eq!(off.would_write.as_deref(), Some("(deleted)"));
+
+        // Args should delete offsets and write the new UTC timestamp.
+        let args = build_exiftool_args_from_comparison(&c);
+        assert!(args.contains(&"-DateTimeOriginal=2021:01:01 00:00:00".to_string()));
+        assert!(args.contains(&"-OffsetTimeOriginal=".to_string()));
+        assert!(args.contains(&"-OffsetTimeDigitized=".to_string()));
+        assert!(args.contains(&"-OffsetTime=".to_string()));
+    }
 }
