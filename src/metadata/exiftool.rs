@@ -420,12 +420,14 @@ fn parse_exiftool_json_output(
     Ok(map)
 }
 
-/// Convert a `serde_json::Value` that is either a number or a numeric
-/// string to `i64`.  exiftool `-n -json` produces numbers, but some
-/// versions emit strings — handle both.
+/// Convert a `serde_json::Value` to epoch seconds for `DateTimeOriginal`.
 ///
-/// As a fallback, also parses EXIF date-time strings (`YYYY:MM:DD HH:MM:SS`)
-/// and converts them to epoch seconds.
+/// exiftool `-n` returns the raw EXIF value, which depends on the file
+/// format: JPEG / HEIC store it as a formatted string
+/// (`"YYYY:MM:DD HH:MM:SS"`), while some video formats (MP4 / QuickTime)
+/// store a numeric epoch.  Both are handled:
+/// 1. JSON number  →  direct epoch (video formats)
+/// 2. JSON string  →  try epoch integer, then EXIF date-time parse
 fn json_number_to_i64(v: &Option<serde_json::Value>) -> Option<i64> {
     match v {
         Some(serde_json::Value::Number(n)) => n.as_i64(),
@@ -459,10 +461,12 @@ fn json_number_to_f64(v: &Option<serde_json::Value>) -> Option<f64> {
 
 /// Parse exiftool's `-n` output into an [`ExistingExif`] struct.
 ///
-/// Expected format (one tag per line, numeric values thanks to `-n`):
+/// Expected format (one tag per line).  With `-n`, GPS tags are numeric
+/// and `DateTimeOriginal` may be an epoch number (video formats) or a
+/// formatted string `YYYY:MM:DD HH:MM:SS` (JPEG / HEIC).
 ///
 /// ```text
-/// Date/Time Original              : 1615811430
+/// Date/Time Original              : 2011:08:18 13:45:51
 /// GPS Latitude                    : 37.7749
 /// GPS Longitude                   : -122.4194
 /// GPS Altitude                    : 16
@@ -778,5 +782,45 @@ mod tests {
         assert!(exif.gps_latitude.is_some());
         assert!(exif.gps_longitude.is_some());
         assert!(exif.gps_altitude.is_none());
+    }
+
+    #[test]
+    fn test_parse_datetime_exif_format_string() {
+        // exiftool -n on JPEG/HEIC returns formatted date strings, not epoch.
+        // "2011:08:18 13:45:51" in UTC → epoch 1313675151.
+        let input = "Date/Time Original              : 2011:08:18 13:45:51\n";
+        let exif = parse_exiftool_read_output(input);
+        assert_eq!(exif.datetime_original, Some(1313675151));
+    }
+
+    #[test]
+    fn test_parse_datetime_epoch_string() {
+        // Some video formats (MP4/QuickTime) return epoch numbers as strings.
+        let input = "Date/Time Original              : 1615811430\n";
+        let exif = parse_exiftool_read_output(input);
+        assert_eq!(exif.datetime_original, Some(1615811430));
+    }
+
+    // === json_number_to_i64 tests ===
+
+    #[test]
+    fn test_json_number_to_i64_from_formatted_string() {
+        // JPEG/HEIC: -n -json returns "2011:08:18 13:45:51"
+        let v = Some(serde_json::Value::String("2011:08:18 13:45:51".to_string()));
+        assert_eq!(json_number_to_i64(&v), Some(1313675151));
+    }
+
+    #[test]
+    fn test_json_number_to_i64_from_number() {
+        // MP4/QuickTime: -n -json may return a numeric epoch
+        let v = Some(serde_json::Value::Number(serde_json::Number::from(1615811430)));
+        assert_eq!(json_number_to_i64(&v), Some(1615811430));
+    }
+
+    #[test]
+    fn test_json_number_to_i64_from_epoch_string() {
+        // Some exiftool versions might return epoch as a string
+        let v = Some(serde_json::Value::String("1615811430".to_string()));
+        assert_eq!(json_number_to_i64(&v), Some(1615811430));
     }
 }
