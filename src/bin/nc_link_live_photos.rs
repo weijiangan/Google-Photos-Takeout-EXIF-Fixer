@@ -3,7 +3,7 @@
 //
 // Reads the live-photo JSON produced by `gphotos-takeout-tool --live-photo-json`
 // and wires up `files-live-photo` metadata on a Nextcloud server via WebDAV
-// (Option A from NEXTCLOUD_LIVE_PHOTO_METADATA.md).
+// (Option A from docs/06-nextcloud-live-photo.md).
 //
 // Paths in the JSON are relative to the original --input directory.  The same
 // relative structure is used on the server:

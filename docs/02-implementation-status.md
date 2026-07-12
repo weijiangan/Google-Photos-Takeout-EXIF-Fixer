@@ -1,6 +1,6 @@
 # gphotos-takeout-tool — Implementation Status
 
-> What was built, what's different from `IMPL_PLAN.md`, and changes made since.
+> What was built, what's different from `docs/01-implementation-plan.md`, and changes made since.
 
 ---
 
@@ -9,8 +9,8 @@
 ```
 gphotos-takeout-tool/
 ├── Cargo.toml
-├── IMPL_PLAN.md              ← original plan
-├── IMPL_STATUS.md             ← this file
+├── docs/01-implementation-plan.md  ← original plan
+├── docs/02-implementation-status.md  ← this file
 ├── src/
 │   ├── main.rs               ← CLI entry point, output formatting, Live Photo JSON export
 │   ├── lib.rs                ← re-exports
@@ -48,7 +48,7 @@ gphotos-takeout-tool/
     └── sample_takeout/
 ```
 
-## Implemented Phases (vs `IMPL_PLAN.md`)
+## Implemented Phases (vs `docs/01-implementation-plan.md`)
 
 ### Phase 0: Project Setup & Foundation — DONE
 
@@ -106,7 +106,7 @@ gphotos-takeout-tool/
 
 ---
 
-## Additions Beyond `IMPL_PLAN.md`
+## Additions Beyond `docs/01-implementation-plan.md`
 
 ### `--compare` mode
 
@@ -147,7 +147,7 @@ Overrides the default collapse threshold of 20 matched/comparison items.
 
 ---
 
-## Deviations from `IMPL_PLAN.md`
+## Deviations from `docs/01-implementation-plan.md`
 
 ### Live Photo video format
 

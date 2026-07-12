@@ -367,7 +367,7 @@ There are **no filters** — every media file in the takeout is processed. The o
 gphotos-takeout-tool/
 ├── Cargo.toml
 ├── README.md
-├── REQ.md                          ← this file
+├── docs/00-spec.md                          ← this file
 ├── src/
 │   ├── main.rs                     ← CLI entry point, clap args
 │   ├── lib.rs                      ← re-exports

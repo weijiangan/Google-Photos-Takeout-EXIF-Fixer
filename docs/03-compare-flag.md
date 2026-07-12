@@ -188,7 +188,7 @@ different existing EXIF.
 | `src/metadata/mod.rs` | +2 | Registered `pub mod compare` |
 | `src/takeout/mod.rs` | +12 | `process()` accepts `compare: bool`, early exiftool check, early return |
 | `src/main.rs` | +166 | Auto-enable dry-run, `print_comparisons()`, `print_asset_comparison()` |
-| `docs/compare-flag.md` | new | This document |
+| `docs/03-compare-flag.md` | new | This document |
 
 ### Deviation from Plan
 

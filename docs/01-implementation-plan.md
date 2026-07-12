@@ -10,8 +10,8 @@
 gphotos-takeout-tool/
 ├── Cargo.toml
 ├── README.md
-├── REQ.md
-├── IMPL_PLAN.md              ← this file
+├── docs/00-spec.md
+├── docs/01-implementation-plan.md  ← this file
 ├── src/
 │   ├── main.rs               ← CLI entry point, clap args
 │   ├── lib.rs                ← re-exports
@@ -79,7 +79,7 @@ gphotos-takeout-tool/
 **Tasks**:
 
 1. Initialize Cargo project with `clap`, `serde`, `serde_json`, `thiserror`, `tracing`, `walkdir`, `chrono`, `globset`, `which`
-2. Create project structure from Section 8 of REQ.md
+2. Create project structure from Section 8 of spec.md
 3. Implement CLI with `--input`, `--dry-run`, `--log` flags
 4. Implement basic directory walking that lists files
 5. Add logging infrastructure
@@ -320,7 +320,7 @@ exiftool -overwrite_original \
   "/path/to/photo.jpg"
 ```
 
-**GPS Conversion** (from REQ.md Section 6.4):
+**GPS Conversion** (from spec.md Section 6.4):
 
 ```rust
 fn decimal_to_gps(decimal_degrees: f64) -> (i32, i32, u32, char) {
@@ -357,7 +357,7 @@ fn decimal_to_gps(decimal_degrees: f64) -> (i32, i32, u32, char) {
    - Exit 2+: errors (fatal)
 3. Implement per-file and batch modes (address Open Question #6)
 
-**Live Photo Handling** (from REQ.md Section 5):
+**Live Photo Handling** (from spec.md Section 5):
 
 ```rust
 fn handle_live_photo(heic_file: &MediaFile, mov_file: &MediaFile, metadata: &GoogleMetaData) {
@@ -390,9 +390,9 @@ fn handle_live_photo(heic_file: &MediaFile, mov_file: &MediaFile, metadata: &Goo
 2. Configurable log levels (`--log debug|info|warn|error`)
 3. CSV/JSON export of matches (address Open Question #4)
 4. Backup original metadata before writing (address Open Question #2)
-5. Error reporting with context (address REQ.md Section 12)
+5. Error reporting with context (address spec.md Section 12)
 
-**Output Format** (from REQ.md Section 12):
+**Output Format** (from spec.md Section 12):
 
 ```
 Processed: 12,345 files
